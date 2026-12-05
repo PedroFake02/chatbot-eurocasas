@@ -470,7 +470,12 @@ export async function crearPrereserva(
 /* 7. Consulta de reserva --------------------------------------------------- */
 export async function consultarReserva(ctx: ToolContext, args: { codigo: string }): Promise<ToolResult> {
   const codigo = (args.codigo ?? "").trim().toUpperCase();
-  if (!codigo) return { ok: false, text: "Pide el código de la pre-reserva (formato EC-XXXXXX)." };
+  if (!codigo)
+    return {
+      ok: false,
+      text: "Pide el código de la pre-reserva (formato EC-XXXXXX).",
+      customerText: "¿Me compartes tu código de pre-reserva (formato EC-XXXXXX)?",
+    };
 
   let reservation = await one<Reservation & { checkin_txt?: string; checkout_txt?: string }>(
     `SELECT r.*, r.checkin::text AS checkin_txt, r.checkout::text AS checkout_txt
@@ -481,6 +486,8 @@ export async function consultarReserva(ctx: ToolContext, args: { codigo: string 
     return {
       ok: false,
       text: "No se encontró una reserva con ese código. No inventes estados: pide verificar el código y ofrece atención de un asesor si el problema continúa.",
+      customerText:
+        "No encontré una reserva con ese código. ¿Puedes verificarlo? Si el problema continúa, te paso con un asesor.",
     };
   }
   reservation = await expireIfNeeded(reservation);
@@ -522,6 +529,7 @@ export async function consultarReserva(ctx: ToolContext, args: { codigo: string 
   return {
     ok: true,
     text: `${statusText}\n\nNo inventes estados ni fechas distintas a estas.`,
+    customerText: statusText,
     data: { codigo: reservation.codigo, estado: reservation.estado, statusText },
   };
 }
@@ -548,22 +556,29 @@ export async function cancelarPrereserva(
       ok: false,
       handoff: true,
       text: `No canceles automáticamente: la reserva ${reservation.codigo} está en estado ${reservation.estado}. Informa que un asesor revisará las condiciones aplicables y deriva el caso.`,
+      customerText: `La pre-reserva ${reservation.codigo} está en estado ${statusLabel[reservation.estado] ?? reservation.estado}. Un asesor revisará las condiciones aplicables y te escribirá por este chat.`,
     };
   }
   if (reservation.estado !== "pendiente_pago") {
     return {
       ok: true,
       text: `La pre-reserva ${reservation.codigo} ya está en estado ${reservation.estado}. Informa el estado real; no la reactives.`,
+      customerText: `Tu pre-reserva ${reservation.codigo} ya está en estado ${statusLabel[reservation.estado] ?? reservation.estado}. No es necesario cancelarla.`,
     };
   }
   if (!args.confirmado) {
     return {
       ok: false,
       text: `Antes de cancelar ${reservation.codigo} pide confirmación expresa al cliente y vuelve a llamar con confirmado=true.`,
+      customerText: `Para cancelar la pre-reserva ${reservation.codigo} necesito que me lo confirmes. ¿Confirmas la cancelación?`,
     };
   }
   if (!AFFIRMATIVE.test(normalizeText(ctx.lastUserText))) {
-    return { ok: false, text: "El último mensaje no confirma la cancelación. Pide confirmación expresa." };
+    return {
+      ok: false,
+      text: "El último mensaje no confirma la cancelación. Pide confirmación expresa.",
+      customerText: `¿Confirmas que quieres cancelar la pre-reserva ${codigo}? Responde «Sí, confirmo».`,
+    };
   }
 
   const updated = await one<Reservation>(
@@ -572,7 +587,11 @@ export async function cancelarPrereserva(
     [reservation.id],
   );
   if (!updated) {
-    return { ok: false, text: "No se pudo confirmar la cancelación. No informes éxito; ofrece derivar a un asesor." };
+    return {
+      ok: false,
+      text: "No se pudo confirmar la cancelación. No informes éxito; ofrece derivar a un asesor.",
+      customerText: "No pude completar la cancelación. Un asesor revisará tu caso y te escribirá por este chat.",
+    };
   }
   await audit(`cliente:${ctx.customerPhone}`, "cancelar_prereserva", "reservation", updated.id, {
     codigo: updated.codigo,

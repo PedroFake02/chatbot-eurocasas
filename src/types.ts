@@ -91,6 +91,8 @@ export type ToolResult = {
   ok: boolean;
   /** Texto que el modelo usa para redactar; incluye datos verificados. */
   text: string;
+  /** Versión lista para enviar tal cual al cliente (sin instrucciones internas). */
+  customerText?: string;
   /** Contenido estructurado para depuración / auditoría. */
   data?: unknown;
   /** Imágenes que el runtime debe enviar antes del texto. */

@@ -53,8 +53,10 @@ function monthDates(raw: string): string[] {
     const year = item.year ?? currentYear;
     return `${year}-${String(item.month).padStart(2, "0")}-${String(item.day).padStart(2, "0")}`;
   });
-  if (iso.length === 2 && iso[1]! < iso[0]!) {
-    // Rango que cruza de año: «28 de diciembre al 3 de enero».
+  if (iso.length === 2 && iso[1]! < iso[0]! && found[1]!.month < found[0]!.month) {
+    // Rango que cruza de año: «28 de diciembre al 3 de enero». Un rango invertido
+    // dentro del mismo mes («23 al 20 de diciembre») se deja tal cual para que la
+    // validación de fechas lo rechace.
     const [y, m, d] = (iso[1] as string).split("-");
     iso[1] = `${Number(y) + 1}-${m}-${d}`;
   }
@@ -166,9 +168,9 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     await ctx.saveContext(ctx.context);
     return {
       replies: [
-        result.ok
-          ? `Listo, tu pre-reserva ${pendiente} quedó cancelada. Si deseas, puedo ayudarte a buscar nuevas fechas.`
-          : result.text,
+                  result.ok
+            ? `Listo, tu pre-reserva ${pendiente} quedó cancelada. Si deseas, puedo ayudarte a buscar nuevas fechas.`
+            : (result.customerText ?? result.text),
       ],
       media: emptyMedia,
       handoff: Boolean(result.handoff),
@@ -188,7 +190,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
         replies: [
           result.ok
             ? `Listo, tu pre-reserva ${code} quedó cancelada. Si deseas, puedo ayudarte a buscar nuevas fechas.`
-            : "No pude completar la cancelación en este momento. Un asesor revisará tu caso.",
+            : (result.customerText ?? "No pude completar la cancelación en este momento. Un asesor revisará tu caso."),
         ],
         media: emptyMedia,
         handoff: Boolean(result.handoff),
@@ -216,7 +218,11 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
   if (code && has(msg, /estado|reserva|pago|comprobante|mi reserva/)) {
     const result = await runTool(ctx, "consultar_reserva", { codigo: code });
     const data = result.data as { statusText?: string } | undefined;
-    return { replies: [data?.statusText ?? result.text], media: emptyMedia, handoff: Boolean(result.handoff) };
+    return {
+      replies: [data?.statusText ?? result.customerText ?? result.text],
+      media: emptyMedia,
+      handoff: Boolean(result.handoff),
+    };
   }
 
   if (has(msg, /pago|yape|plin|cuenta|bcp|interbank|transferencia|comprobante|voucher/)) {
