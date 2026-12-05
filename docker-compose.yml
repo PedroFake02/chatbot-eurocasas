@@ -1,0 +1,71 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-eurocasas}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cambia-esta-clave}
+      POSTGRES_DB: ${POSTGRES_DB:-eurocasas}
+      TZ: ${TZ:-America/Lima}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-eurocasas} -d ${POSTGRES_DB:-eurocasas}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: 3000
+      TZ: ${TZ:-America/Lima}
+      DATABASE_URL: postgres://${POSTGRES_USER:-eurocasas}:${POSTGRES_PASSWORD:-cambia-esta-clave}@db:5432/${POSTGRES_DB:-eurocasas}
+
+      EVOLUTION_API_URL: ${EVOLUTION_API_URL}
+      EVOLUTION_API_KEY: ${EVOLUTION_API_KEY}
+      EVOLUTION_INSTANCE: ${EVOLUTION_INSTANCE:-Euro Tienda}
+      WEBHOOK_TOKEN: ${WEBHOOK_TOKEN}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
+
+      AGENT_MODE: ${AGENT_MODE:-auto}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+
+      PAYMENT_HOLD_HOURS: ${PAYMENT_HOLD_HOURS:-12}
+      # Con los calendarios iCal reales sincronizados, la disponibilidad se valida
+      # contra Airbnb/Booking/Eurocasas. Pon true solo para pruebas sin internet.
+      ALLOW_INTERNAL_ONLY: ${ALLOW_INTERNAL_ONLY:-false}
+      MIN_NIGHTS_DEFAULT: ${MIN_NIGHTS_DEFAULT:-1}
+      ICAL_SYNC_ENABLED: ${ICAL_SYNC_ENABLED:-true}
+      ICAL_SYNC_MINUTES: ${ICAL_SYNC_MINUTES:-30}
+      ICAL_TIMEOUT_MS: ${ICAL_TIMEOUT_MS:-12000}
+
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-cambia-esta-clave}
+    ports:
+      # Opcional: expone la app en el host para depurar. Dokploy usa el dominio,
+      # así que puedes borrar esta sección si no necesitas el puerto directo.
+      - "${APP_PORT:-3000}:3000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  postgres_data:
