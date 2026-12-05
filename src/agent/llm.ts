@@ -32,7 +32,11 @@ export async function runLlm(
   let handoff = false;
   let finalText = "";
 
+  // Tope global: si el proveedor se cuelga, el modo demo responde igual en el webhook.
+  const deadline = Date.now() + 50_000;
   for (let step = 0; step < 6; step += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining < 5_000) throw new Error("El LLM no respondió dentro del tiempo máximo");
     const response = await fetch(`${config.agent.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
@@ -46,7 +50,7 @@ export async function runLlm(
         tool_choice: "auto",
         temperature: 0.3,
       }),
-      signal: AbortSignal.timeout(45_000),
+      signal: AbortSignal.timeout(Math.min(45_000, remaining)),
     });
 
     if (!response.ok) {

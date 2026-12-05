@@ -128,6 +128,22 @@ Secuencia de prueba recomendada:
 7. `Quiero cancelar EC-XXXXXX` → pide confirmación; al confirmar, cancela solo si está `pendiente_pago`.
 8. `Somos 3 personas` → deriva a asesor (capacidad máxima 2).
 
+### Probar con WhatsApp real y diagnosticar
+
+1. En `/admin`, tarjeta **WhatsApp · Evolution API**: la conexión debe decir `open` y el webhook debe mostrar **coincide**.
+2. Pulsa **Registrar / actualizar webhook** y escribe desde otro celular al número de la instancia.
+3. En **Últimos mensajes entrantes** el mensaje debe pasar de `recibido` a `respondido` en segundos; ahí mismo se ve el motivo cuando algo se ignora o el error exacto de Evolution.
+4. Si no aparece nada, ejecuta el diagnóstico (lee las claves del entorno o de un `.env` en la raíz):
+
+```bash
+npm run probar                              # estado + batería de 44 comprobaciones
+npm run probar -- --fix                     # vuelve a registrar el webhook
+npm run probar -- --enviar=51999888777      # prueba el envío desde tu instancia
+npm run probar -- --webhook=51999888777     # simula un entrante firmado y espera la respuesta
+```
+
+El script revisa instancia, conexión, webhook, token, modo del agente y últimos eventos, y después corre `scripts/test-flujo.mjs` contra el bot desplegado.
+
 ---
 
 ## 5. Qué hace el backend

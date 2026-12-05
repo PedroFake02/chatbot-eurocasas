@@ -4,7 +4,8 @@ import { config } from "../config.js";
 import { one, query } from "../db.js";
 import { notifyCustomer } from "../notify.js";
 import { handleInbound } from "./webhook.js";
-import { evolutionStatus, fetchConnectionState, fetchWebhook, setWebhook } from "../evolution/client.js";
+import { evolutionStatus, fetchConnectionState, fetchWebhookState, sendText, setWebhook } from "../evolution/client.js";
+import { diagnostics, recentEvents } from "../evolution/diagnostics.js";
 import { dbKind } from "../db.js";
 import { humanDate, humanTime, log, money } from "../util.js";
 import type { Inbound } from "../evolution/inbound.js";
@@ -16,6 +17,24 @@ const esc = (value: unknown): string =>
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+
+const EVENT_LABEL: Record<string, string> = {
+  recibido: "recibido",
+  procesado: "respondido",
+  ignorado: "ignorado",
+  rechazado: "rechazado (token)",
+  error: "error al procesar",
+  error_envio: "no se pudo enviar",
+};
+
+const EVENT_CLASS: Record<string, string> = {
+  procesado: "confirmada",
+  recibido: "bot",
+  ignorado: "",
+  rechazado: "rechazada",
+  error: "rechazada",
+  error_envio: "rechazada",
+};
 
 const STATUS_LABEL: Record<string, string> = {
   pendiente_pago: "Pendiente de pago",
@@ -121,23 +140,17 @@ async function dashboard(request: FastifyRequest): Promise<string> {
   );
   const demoCount = await one<{ total: string | number }>(`SELECT count(*) AS total FROM apartments WHERE es_demo`);
   const evo = evolutionStatus();
-  const evolutionReady = evo.urlConfigured && evo.keyConfigured;
-  const [hook, connection] = await Promise.all([
-    evolutionReady ? fetchWebhook() : Promise.resolve({ ok: false, body: "Evolution no configurado" }),
-    fetchConnectionState(),
-  ]);
-  const base = (config.publicBaseUrl || `https://${request.headers.host ?? ""}`).replace(/\/+$/, "");
+  const base = (config.publicBaseUrl || `${request.protocol}://${request.headers.host ?? ""}`).replace(/\/+$/, "");
   const targetWebhook = `${base}/webhook/evolution`;
-  let hookUrl = "";
-  let hookEnabled: boolean | null = null;
-  try {
-    const parsed = JSON.parse(hook.body) as { url?: string; enabled?: boolean };
-    hookUrl = typeof parsed.url === "string" ? parsed.url : "";
-    hookEnabled = typeof parsed.enabled === "boolean" ? parsed.enabled : null;
-  } catch {
-    hookUrl = "";
-  }
-  const hookMatches = hookUrl.replace(/\/+$/, "") === targetWebhook;
+  const [hook, connection, events] = await Promise.all([
+    fetchWebhookState(),
+    fetchConnectionState(),
+    recentEvents(12),
+  ]);
+  const hookUrl = hook.url;
+  const hookEnabled = hook.enabled;
+  const hookMatches = Boolean(hookUrl) && hookUrl.replace(/\/+$/, "") === targetWebhook;
+  const everReceived = events.some((item) => ["recibido", "procesado", "error_envio"].includes(item.estado));
   const flash = (request.query ?? {}) as { wa?: string; msg?: string };
 
   const stateCards = ["pendiente_pago", "revision_pago", "confirmada", "vencida", "cancelada", "rechazada"]
@@ -196,22 +209,52 @@ ${flash.wa ? `<div class="notice"><strong>${flash.wa === "ok" ? "Listo:" : "Aten
 <div class="card">
   <p class="muted">Instancia: <strong>${esc(evo.instance)}</strong> · conexión: <strong>${connection.state ? esc(connection.state) : "no disponible"}</strong>${
     connection.ok ? "" : ` (${esc(connection.detail)})`
-  }</p>
+  } · agente: <strong>${config.agent.mode}</strong>${config.agent.apiKey.length > 0 ? " (LLM activo)" : " (sin OPENAI_API_KEY: reglas)"}</p>
   <p class="muted">Webhook actual: ${
     hookUrl
       ? `<strong>${esc(hookUrl)}</strong>${hookEnabled === false ? " (desactivado)" : ""}${
           hookMatches ? " · <span class=\"tag confirmada\">coincide</span>" : ` · esperado <strong>${esc(targetWebhook)}</strong>`
         }`
       : hook.ok
-        ? "sin registrar"
-        : `no se pudo consultar (${esc(hook.body.slice(0, 120))})`
+        ? "<strong>sin registrar</strong>"
+        : `no se pudo consultar (${esc(hook.raw.slice(0, 120))})`
   }</p>
+  <p class="muted">Token del webhook: <strong>${config.webhookToken ? "configurado" : "vacío (acepta cualquier origen)"}</strong> · header registrado en Evolution: <strong>${
+    Object.keys(hook.headers).some((key) => key.toLowerCase() === "x-webhook-token") ? "x-webhook-token" : "ninguno"
+  }</strong></p>
+  ${config.webhookToken && hookUrl && !Object.keys(hook.headers).some((key) => key.toLowerCase() === "x-webhook-token") ? '<div class="notice"><strong>Evolution no tiene registrado el header del token.</strong> Vuelve a registrar el webhook con el botón de abajo; si tu versión de Evolution no reenvía headers, el webhook también acepta la API key global.</div>' : ""}
   ${config.webhookToken ? "" : '<div class="notice"><strong>WEBHOOK_TOKEN vacío:</strong> el webhook acepta cualquier origen. Define uno en las variables de entorno antes de atender clientes.</div>'}
   <form method="post" action="/admin/evolution/webhook" class="row">
     <div><label class="muted">URL pública del webhook</label><input name="url" value="${esc(targetWebhook)}" required></div>
     <div style="display:flex;align-items:flex-end"><button type="submit">Registrar / actualizar webhook</button></div>
   </form>
   <p class="muted" style="margin:10px 0 0">Se registra en Evolution con el evento <code>MESSAGES_UPSERT</code> y el header <code>x-webhook-token</code> tomado de tu variable de entorno. Si la conexión dice <code>close</code>, escanea el QR en el manager de Evolution.</p>
+  <form method="post" action="/admin/evolution/prueba" class="row" style="margin-top:14px">
+    <div><label class="muted">Enviar mensaje de prueba a un WhatsApp (con código de país)</label><input name="phone" placeholder="51999888777" required></div>
+    <div style="display:flex;align-items:flex-end"><button type="submit" class="alt">Enviar por WhatsApp</button></div>
+  </form>
+  <p class="muted" style="margin:8px 0 0">Prueba el envío con tu propia instancia. Si este mensaje no llega, el problema es de conexión o de la API key de Evolution, no del bot.</p>
+</div>
+
+<h2>Últimos mensajes entrantes</h2>
+${!everReceived && hookMatches && (connection.state ?? "") === "open" ? '<div class="notice"><strong>Todavía no llega ningún mensaje al bot.</strong> Si ya escribiste desde tu celular: confirma que lo enviaste al número de la instancia (no a otro), que el webhook coincide y que Evolution muestra el evento <code>MESSAGES_UPSERT</code> en su log. Con el webhook bien registrado el mensaje debe aparecer aquí en segundos.</div>' : ""}
+<div class="card">
+  ${
+    events.length === 0
+      ? '<p class="muted">Sin eventos del webhook todavía.</p>'
+      : `<table><thead><tr><th>Cuándo</th><th>Teléfono</th><th>Tipo</th><th>Estado</th><th>Detalle</th></tr></thead><tbody>${events
+          .map(
+            (item) => `<tr>
+              <td class="muted">${esc(humanDate(item.creado_en))} ${esc(humanTime(item.creado_en))}</td>
+              <td>${esc(item.telefono ?? "—")}</td>
+              <td class="muted">${esc(item.tipo ?? item.evento ?? "—")}</td>
+              <td><span class="tag ${EVENT_CLASS[item.estado] ?? ""}">${esc(EVENT_LABEL[item.estado] ?? item.estado)}</span></td>
+              <td class="muted">${esc((item.error ?? item.motivo ?? item.respuesta ?? "").slice(0, 160))}</td>
+            </tr>`,
+          )
+          .join("")}</tbody></table>`
+  }
+  <p class="muted" style="margin:10px 0 0">Un mensaje real aparece como <strong>recibido</strong> y luego <strong>respondido</strong>. <strong>Ignorado</strong> indica grupos, mensajes propios o duplicados. <strong>No se pudo enviar</strong> muestra el error exacto de Evolution. <a href="/admin/evolution/diagnostico">Ver diagnóstico JSON</a></p>
 </div>
 
 <h2>Probar el bot sin WhatsApp</h2>
@@ -642,9 +685,32 @@ export function registerAdmin(app: FastifyInstance): void {
     return reply.redirect("/admin/pagos", 303);
   });
 
+  app.get("/admin/evolution/diagnostico", async (request, reply) => {
+    const base = (config.publicBaseUrl || `${request.protocol}://${request.headers.host ?? ""}`).replace(/\/+$/, "");
+    return reply.send(await diagnostics(base));
+  });
+
+  app.post("/admin/evolution/prueba", async (request, reply) => {
+    const body = request.body as { phone?: string; text?: string };
+    const phone = (body.phone ?? "").replace(/\D/g, "");
+    const text =
+      (body.text ?? "").trim() ||
+      "Prueba de EUROCASAS: si recibes este mensaje, el envío de WhatsApp funciona correctamente.";
+    const wantsJson = String(request.headers.accept ?? "").includes("application/json");
+    const back = (ok: boolean, msg: string): FastifyReply => {
+      if (wantsJson) return reply.send({ ok, mensaje: msg });
+      return reply.redirect(`/admin?wa=${ok ? "ok" : "fail"}&msg=${encodeURIComponent(msg)}`, 303);
+    };
+    if (!phone) return back(false, "Indica un teléfono con código de país, por ejemplo 51999888777.");
+    const result = await sendText(phone, text);
+    return result.ok
+      ? back(true, `Mensaje enviado a ${phone} por WhatsApp.`)
+      : back(false, `Evolution rechazó el envío a ${phone}: ${result.error ?? "sin detalle"}`);
+  });
+
   app.post("/admin/evolution/webhook", async (request, reply) => {
     const body = request.body as { url?: string };
-    const base = (config.publicBaseUrl || `https://${request.headers.host ?? ""}`).replace(/\/+$/, "");
+    const base = (config.publicBaseUrl || `${request.protocol}://${request.headers.host ?? ""}`).replace(/\/+$/, "");
     const url = (body.url ?? "").trim() || `${base}/webhook/evolution`;
     const back = (ok: boolean, msg: string): FastifyReply =>
       reply.redirect(`/admin?wa=${ok ? "ok" : "fail"}&msg=${encodeURIComponent(msg)}`, 303);

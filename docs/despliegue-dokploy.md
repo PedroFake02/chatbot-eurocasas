@@ -302,3 +302,38 @@ revisa que la red creada por Dokploy esté asociada al servicio.
 - [ ] Simulación en `/admin` devuelve catálogo y ficha.
 - [ ] Webhook registrado en Evolution con `x-webhook-token` y evento `MESSAGES_UPSERT`.
 - [ ] Mensaje real desde WhatsApp responde.
+
+---
+
+## 10. Si el bot no responde en WhatsApp
+
+Abre `/admin` y mira **Últimos mensajes entrantes**. Cada mensaje real deja un
+registro con su estado:
+
+| Lo que ves | Qué significa | Qué hacer |
+| --- | --- | --- |
+| No aparece ningún evento | El webhook no está registrado, apunta a otra URL/instancia o la instancia está desconectada. | `npm run probar -- --fix` y revisa que la conexión diga `open`. |
+| `rechazado (token)` | Evolution envía un `x-webhook-token` distinto al `WEBHOOK_TOKEN` del bot. | Corrige la variable, redespliega y vuelve a registrar el webhook. |
+| `ignorado · conversación en atención humana` | Un asesor tomó el control de ese chat. | `/admin → Conversaciones → Abrir → Devolver al bot`. |
+| `ignorado · mensaje propio / grupo / duplicado` | Filtros normales: el bot no responde a sus propios envíos, a grupos ni repite un mensaje ya procesado. | Nada. |
+| `no se pudo enviar` | El bot generó la respuesta pero Evolution la rechazó (API key, instancia o número). | Pulsa **Enviar por WhatsApp** en la tarjeta de Evolution para aislar el envío. |
+| `error al procesar` | Falló el pipeline (base de datos, LLM, herramienta). | Revisa los logs del contenedor en Dokploy con la hora del evento. |
+| `recibido` sin `respondido` | El mensaje llegó pero la respuesta no terminó. | Espera unos segundos y revisa los logs; el LLM tiene un tope de 50 s y cae a modo reglas. |
+
+El diagnóstico completo, con tus claves:
+
+```bash
+npm run probar                              # estado + batería completa
+npm run probar -- --fix                     # registra el webhook en la URL pública
+npm run probar -- --enviar=51999888777      # envía un WhatsApp de prueba
+npm run probar -- --webhook=51999888777     # POST firmado al webhook y espera la respuesta
+```
+
+Se puede ejecutar dentro del contenedor (Dokploy → servicio `app` → Terminal) sin
+instalar nada, o en tu equipo con un `.env` que tenga `BASE`, `ADMIN_USER`,
+`ADMIN_PASSWORD`, `WEBHOOK_TOKEN`, `EVOLUTION_API_URL`, `EVOLUTION_API_KEY`,
+`EVOLUTION_INSTANCE` y `PUBLIC_BASE_URL`.
+
+Si el webhook coincide y la instancia está `open` pero el mensaje real nunca
+aparece, el problema está en Evolution: revisa en su manager que la instancia sea
+la misma que `EVOLUTION_INSTANCE` y que el evento `MESSAGES_UPSERT` esté activo.

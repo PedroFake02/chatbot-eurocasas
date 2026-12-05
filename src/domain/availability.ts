@@ -139,10 +139,13 @@ export async function checkAvailability(
     [apartment.id],
   );
 
+  // ALLOW_INTERNAL_ONLY=true significa exactamente eso: validar solo contra
+  // reservas y bloqueos internos, sin exigir que los iCal externos estén frescos.
+  if (config.allowInternalOnly) {
+    return { available: true, verified: true, sources: ["solo_calendario_interno"] };
+  }
+
   if (sources.length === 0) {
-    if (config.allowInternalOnly) {
-      return { available: true, verified: true, sources: ["solo_calendario_interno"] };
-    }
     return {
       available: false,
       verified: false,

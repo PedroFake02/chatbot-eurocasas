@@ -5,6 +5,7 @@ import { ensureConversation, insertInboundOnce, recordMessage, runAgent } from "
 import { runTool } from "../tools/index.js";
 import { parseEvolutionPayload, shouldProcess, type Inbound } from "../evolution/inbound.js";
 import { sendImage, sendText } from "../evolution/client.js";
+import { recordEvent } from "../evolution/diagnostics.js";
 import { log } from "../util.js";
 import type { ConversationContext } from "../types.js";
 
@@ -21,16 +22,63 @@ function schedule(key: string, task: () => Promise<void>): void {
   chains.set(key, tracked);
 }
 
-function tokenOk(headers: Record<string, unknown>, queryToken: unknown): boolean {
-  if (!config.webhookToken) return true;
+type TokenCheck = { ok: boolean; reason?: string };
+
+function tokenOk(headers: Record<string, unknown>, queryToken: unknown): TokenCheck {
+  if (!config.webhookToken) return { ok: true };
+  const token = config.webhookToken;
   const header = headers["x-webhook-token"] ?? headers["X-Webhook-Token"];
-  return header === config.webhookToken || queryToken === config.webhookToken;
+  if (header === token || queryToken === token) return { ok: true };
+  // Algunas versiones de Evolution no reenvían headers personalizados. En ese caso
+  // solo Evolución conoce la API key global, así que también se acepta.
+  if (config.evolution.apiKey && headers.apikey === config.evolution.apiKey) return { ok: true };
+  return {
+    ok: false,
+    reason: header || queryToken ? "token distinto al configurado" : "la petición no trae x-webhook-token",
+  };
 }
 
 /** Procesa un mensaje entrante. Devuelve lo que se respondió (útil para simulación). */
 export async function handleInbound(
   inbound: Inbound,
   options: { dryRun?: boolean } = {},
+): Promise<{ replies: string[]; media: number; skipped?: string }> {
+  const deliveries: string[] = [];
+  try {
+    const result = await processInbound(inbound, options, deliveries);
+    if (!options.dryRun) {
+      await recordEvent({
+        evento: inbound.event,
+        jid: inbound.jid,
+        telefono: inbound.phone,
+        tipo: inbound.tipo,
+        estado: result.skipped ? "ignorado" : deliveries.length > 0 ? "error_envio" : "procesado",
+        motivo: result.skipped ?? null,
+        respuesta: result.replies.join("\n---\n") || null,
+        error: deliveries.join(" | ") || null,
+      });
+    }
+    return result;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!options.dryRun) {
+      await recordEvent({
+        evento: inbound.event,
+        jid: inbound.jid,
+        telefono: inbound.phone,
+        tipo: inbound.tipo,
+        estado: "error",
+        error: message,
+      });
+    }
+    throw error;
+  }
+}
+
+async function processInbound(
+  inbound: Inbound,
+  options: { dryRun?: boolean },
+  deliveries: string[],
 ): Promise<{ replies: string[]; media: number; skipped?: string }> {
   const check = shouldProcess(inbound);
   if (!check.ok) return { replies: [], media: 0, skipped: check.reason };
@@ -57,7 +105,9 @@ export async function handleInbound(
 
   const reply = async (text: string): Promise<void> => {
     await recordMessage(conversation.id, "out", "assistant", text);
-    if (!options.dryRun) await sendText(customer.telefono, text);
+    if (options.dryRun) return;
+    const sent = await sendText(customer.telefono, text);
+    if (!sent.ok) deliveries.push(sent.error ?? "envío fallido");
   };
 
   const ctx = {
@@ -118,7 +168,10 @@ export async function handleInbound(
   for (const item of output.media) {
     if (options.dryRun) continue;
     const sent = await sendImage(customer.telefono, item.url, item.caption);
-    if (!sent.ok) log(`[webhook] no se pudo enviar imagen a ${customer.telefono}`);
+    if (!sent.ok) {
+      log(`[webhook] no se pudo enviar imagen a ${customer.telefono}`);
+      deliveries.push(`imagen: ${sent.error ?? "falló"}`);
+    }
   }
 
   for (const text of output.replies) {
@@ -133,20 +186,47 @@ export function registerWebhook(app: FastifyInstance): void {
   app.get("/webhook/evolution", async (_request, reply) => reply.send({ ok: true, service: "eurocasas-bot" }));
 
   app.post("/webhook/evolution", async (request, reply) => {
-    if (!tokenOk(request.headers as Record<string, unknown>, (request.query as Record<string, unknown>)?.token)) {
-      return reply.code(401).send({ ok: false, error: "token inválido" });
+    const check = tokenOk(request.headers as Record<string, unknown>, (request.query as Record<string, unknown>)?.token);
+    if (!check.ok) {
+      log(`[webhook] rechazado: ${check.reason ?? "token inválido"}`);
+      await recordEvent({
+        evento: "webhook",
+        jid: null,
+        telefono: null,
+        tipo: null,
+        estado: "rechazado",
+        motivo: check.reason ?? "token inválido",
+      });
+      return reply.code(401).send({ ok: false, error: "token inválido", motivo: check.reason });
     }
 
     const inbound = parseEvolutionPayload(request.body);
     if (!inbound) return reply.send({ ok: true, ignored: "evento sin mensaje" });
 
-    const check = shouldProcess(inbound);
-    if (!check.ok) return reply.send({ ok: true, ignored: check.reason });
+    const processable = shouldProcess(inbound);
+    if (!processable.ok) {
+      await recordEvent({
+        evento: inbound.event,
+        jid: inbound.jid,
+        telefono: inbound.phone,
+        tipo: inbound.tipo,
+        estado: "ignorado",
+        motivo: processable.reason ?? "no procesable",
+      });
+      return reply.send({ ok: true, ignored: processable.reason });
+    }
 
-    const accepted = { ok: true, received: true };
+    await recordEvent({
+      evento: inbound.event,
+      jid: inbound.jid,
+      telefono: inbound.phone,
+      tipo: inbound.tipo,
+      estado: "recibido",
+    });
+
     schedule(inbound.phone, async () => {
       await handleInbound(inbound);
     });
-    return reply.send(accepted);
+    return reply.send({ ok: true, received: true });
   });
 }

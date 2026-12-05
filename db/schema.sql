@@ -197,3 +197,18 @@ CREATE TABLE IF NOT EXISTS jobs (
   creado_en   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_pending ON jobs(estado, ejecutar_en);
+
+-- Diagnóstico del webhook: qué llegó, qué se ignoró y qué se respondió.
+CREATE TABLE IF NOT EXISTS webhook_events (
+  id          BIGSERIAL PRIMARY KEY,
+  evento      TEXT,
+  jid         TEXT,
+  telefono    TEXT,
+  tipo        TEXT,
+  estado      TEXT NOT NULL,
+  motivo      TEXT,
+  respuesta   TEXT,
+  error       TEXT,
+  creado_en   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_events_created ON webhook_events(creado_en DESC);
