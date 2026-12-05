@@ -4,7 +4,7 @@ import { config } from "../config.js";
 import { one, query } from "../db.js";
 import { notifyCustomer } from "../notify.js";
 import { handleInbound } from "./webhook.js";
-import { evolutionStatus } from "../evolution/client.js";
+import { evolutionStatus, fetchConnectionState, fetchWebhook, setWebhook } from "../evolution/client.js";
 import { dbKind } from "../db.js";
 import { humanDate, humanTime, log, money } from "../util.js";
 import type { Inbound } from "../evolution/inbound.js";
@@ -95,7 +95,7 @@ function layout(title: string, body: string): string {
 </html>`;
 }
 
-async function dashboard(): Promise<string> {
+async function dashboard(request: FastifyRequest): Promise<string> {
   const states = await query<{ estado: string; total: string | number }>(
     `SELECT estado, count(*) AS total FROM reservations GROUP BY estado`,
   );
@@ -121,6 +121,24 @@ async function dashboard(): Promise<string> {
   );
   const demoCount = await one<{ total: string | number }>(`SELECT count(*) AS total FROM apartments WHERE es_demo`);
   const evo = evolutionStatus();
+  const evolutionReady = evo.urlConfigured && evo.keyConfigured;
+  const [hook, connection] = await Promise.all([
+    evolutionReady ? fetchWebhook() : Promise.resolve({ ok: false, body: "Evolution no configurado" }),
+    fetchConnectionState(),
+  ]);
+  const base = (config.publicBaseUrl || `https://${request.headers.host ?? ""}`).replace(/\/+$/, "");
+  const targetWebhook = `${base}/webhook/evolution`;
+  let hookUrl = "";
+  let hookEnabled: boolean | null = null;
+  try {
+    const parsed = JSON.parse(hook.body) as { url?: string; enabled?: boolean };
+    hookUrl = typeof parsed.url === "string" ? parsed.url : "";
+    hookEnabled = typeof parsed.enabled === "boolean" ? parsed.enabled : null;
+  } catch {
+    hookUrl = "";
+  }
+  const hookMatches = hookUrl.replace(/\/+$/, "") === targetWebhook;
+  const flash = (request.query ?? {}) as { wa?: string; msg?: string };
 
   const stateCards = ["pendiente_pago", "revision_pago", "confirmada", "vencida", "cancelada", "rechazada"]
     .map((state) => {
@@ -172,6 +190,29 @@ ${conversations
   )
   .join("") || `<tr><td colspan="5" class="muted">Todavía no hay conversaciones.</td></tr>`}
 </tbody></table>
+
+<h2>WhatsApp · Evolution API</h2>
+${flash.wa ? `<div class="notice"><strong>${flash.wa === "ok" ? "Listo:" : "Atención:"}</strong> ${esc(flash.msg ?? "")}</div>` : ""}
+<div class="card">
+  <p class="muted">Instancia: <strong>${esc(evo.instance)}</strong> · conexión: <strong>${connection.state ? esc(connection.state) : "no disponible"}</strong>${
+    connection.ok ? "" : ` (${esc(connection.detail)})`
+  }</p>
+  <p class="muted">Webhook actual: ${
+    hookUrl
+      ? `<strong>${esc(hookUrl)}</strong>${hookEnabled === false ? " (desactivado)" : ""}${
+          hookMatches ? " · <span class=\"tag confirmada\">coincide</span>" : ` · esperado <strong>${esc(targetWebhook)}</strong>`
+        }`
+      : hook.ok
+        ? "sin registrar"
+        : `no se pudo consultar (${esc(hook.body.slice(0, 120))})`
+  }</p>
+  ${config.webhookToken ? "" : '<div class="notice"><strong>WEBHOOK_TOKEN vacío:</strong> el webhook acepta cualquier origen. Define uno en las variables de entorno antes de atender clientes.</div>'}
+  <form method="post" action="/admin/evolution/webhook" class="row">
+    <div><label class="muted">URL pública del webhook</label><input name="url" value="${esc(targetWebhook)}" required></div>
+    <div style="display:flex;align-items:flex-end"><button type="submit">Registrar / actualizar webhook</button></div>
+  </form>
+  <p class="muted" style="margin:10px 0 0">Se registra en Evolution con el evento <code>MESSAGES_UPSERT</code> y el header <code>x-webhook-token</code> tomado de tu variable de entorno. Si la conexión dice <code>close</code>, escanea el QR en el manager de Evolution.</p>
+</div>
 
 <h2>Probar el bot sin WhatsApp</h2>
 <div class="card">
@@ -487,7 +528,7 @@ export function registerAdmin(app: FastifyInstance): void {
     reply.send({ ok: true, db: dbKind(), evolution: evolutionStatus(), date: new Date().toISOString() }),
   );
 
-  app.get("/admin", async (_request, reply) => reply.type("text/html").send(layout("Resumen", await dashboard())));
+  app.get("/admin", async (request, reply) => reply.type("text/html").send(layout("Resumen", await dashboard(request))));
   app.get("/admin/conversaciones", async (_request, reply) =>
     reply.type("text/html").send(layout("Conversaciones", await conversationsPage())),
   );
@@ -599,6 +640,19 @@ export function registerAdmin(app: FastifyInstance): void {
   app.post("/admin/pagos/:id/toggle", async (request, reply) => {
     await query(`UPDATE payment_methods SET activo = NOT activo WHERE id = $1`, [idParam(request)]);
     return reply.redirect("/admin/pagos", 303);
+  });
+
+  app.post("/admin/evolution/webhook", async (request, reply) => {
+    const body = request.body as { url?: string };
+    const base = (config.publicBaseUrl || `https://${request.headers.host ?? ""}`).replace(/\/+$/, "");
+    const url = (body.url ?? "").trim() || `${base}/webhook/evolution`;
+    const back = (ok: boolean, msg: string): FastifyReply =>
+      reply.redirect(`/admin?wa=${ok ? "ok" : "fail"}&msg=${encodeURIComponent(msg)}`, 303);
+    if (!url.startsWith("https://")) return back(false, "La URL del webhook debe empezar con https://");
+    const result = await setWebhook({ url, token: config.webhookToken || undefined });
+    return result.ok
+      ? back(true, `Webhook registrado en ${url}`)
+      : back(false, `Evolution rechazó el registro: ${result.body.slice(0, 200)}`);
   });
 
   app.post("/admin/simular", async (request, reply) => {

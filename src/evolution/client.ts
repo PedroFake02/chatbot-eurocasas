@@ -72,6 +72,7 @@ export type WebhookConfig = {
 };
 
 export async function setWebhook(options: WebhookConfig): Promise<{ ok: boolean; body: string }> {
+  if (!configured()) return { ok: false, body: "EVOLUTION_API_URL / EVOLUTION_API_KEY no configurados" };
   const webhook: Record<string, unknown> = {
     enabled: true,
     url: options.url,
@@ -86,15 +87,41 @@ export async function setWebhook(options: WebhookConfig): Promise<{ ok: boolean;
   return { ok: response.ok, body: (await response.text()).slice(0, 800) };
 }
 
-export async function fetchWebhook(): Promise<{ ok: boolean; body: string }> {
+export async function fetchWebhook(timeoutMs = 6_000): Promise<{ ok: boolean; body: string }> {
+  if (!configured()) return { ok: false, body: "EVOLUTION_API_URL / EVOLUTION_API_KEY no configurados" };
   try {
     const response = await fetch(
       `${config.evolution.url}/webhook/find/${encodeURIComponent(config.evolution.instance)}`,
-      { headers: { apikey: config.evolution.apiKey }, signal: AbortSignal.timeout(15_000) },
+      { headers: { apikey: config.evolution.apiKey }, signal: AbortSignal.timeout(timeoutMs) },
     );
     return { ok: response.ok, body: (await response.text()).slice(0, 800) };
   } catch (error) {
     return { ok: false, body: errorMessage(error) };
+  }
+}
+
+export type ConnectionState = { ok: boolean; state: string | null; detail: string };
+
+/** Estado de la sesión de WhatsApp de la instancia: "open" = conectada, "close" = hay que escanear QR. */
+export async function fetchConnectionState(timeoutMs = 6_000): Promise<ConnectionState> {
+  if (!configured()) return { ok: false, state: null, detail: "Evolution no configurado" };
+  try {
+    const response = await fetch(
+      `${config.evolution.url}/instance/connectionState/${encodeURIComponent(config.evolution.instance)}`,
+      { headers: { apikey: config.evolution.apiKey }, signal: AbortSignal.timeout(timeoutMs) },
+    );
+    const body = await response.text();
+    if (!response.ok) return { ok: false, state: null, detail: `HTTP ${response.status}` };
+    let state: string | null = null;
+    try {
+      const parsed = JSON.parse(body) as { instance?: { state?: string }; state?: string };
+      state = parsed.instance?.state ?? parsed.state ?? null;
+    } catch {
+      state = null;
+    }
+    return { ok: true, state, detail: body.slice(0, 200) };
+  } catch (error) {
+    return { ok: false, state: null, detail: errorMessage(error) };
   }
 }
 
