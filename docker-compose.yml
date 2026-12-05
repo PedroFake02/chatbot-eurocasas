@@ -50,10 +50,11 @@ services:
 
       ADMIN_USER: ${ADMIN_USER:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-cambia-esta-clave}
-    ports:
-      # Opcional: expone la app en el host para depurar. Dokploy usa el dominio,
-      # así que puedes borrar esta sección si no necesitas el puerto directo.
-      - "${APP_PORT:-3000}:3000"
+    # Sin `ports`: en Dokploy el tráfico entra por Traefik (Domains → service `app`,
+    # port 3000). El host ya usa el 3000 para el panel de Dokploy, así que publicar
+    # el puerto aquí falla con "port is already allocated".
+    expose:
+      - "3000"
     healthcheck:
       test:
         [

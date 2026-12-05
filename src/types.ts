@@ -1,0 +1,100 @@
+export type Apartment = {
+  id: number;
+  codigo: string;
+  slug: string;
+  nombre: string;
+  distrito: string;
+  direccion: string | null;
+  referencia: string | null;
+  descripcion: string | null;
+  capacidad: number;
+  habitaciones: number | null;
+  camas: number | null;
+  banos: number | null;
+  precio_base: string;
+  limpieza: string;
+  moneda: string;
+  estadia_minima: number;
+  amenidades: string[];
+  activo: boolean;
+  es_demo: boolean;
+  mapa_url: string | null;
+  web_url: string | null;
+};
+
+export type Reservation = {
+  id: number;
+  codigo: string;
+  apartment_id: number;
+  customer_id: number;
+  conversation_id: number | null;
+  huesped_nombre: string;
+  checkin: string;
+  checkout: string;
+  huespedes: number;
+  noches: number;
+  precio_noche: string;
+  limpieza: string;
+  total: string;
+  moneda: string;
+  estado: ReservationStatus;
+  expira_en: string;
+  motivo_estado: string | null;
+  creado_en: string;
+  actualizado_en: string;
+};
+
+export type ReservationStatus =
+  | "pendiente_pago"
+  | "revision_pago"
+  | "confirmada"
+  | "vencida"
+  | "cancelada"
+  | "rechazada";
+
+export type ConversationContext = {
+  lastCatalog?: Array<{ n: number; slug: string; nombre: string; distrito: string; precio: number }>;
+  selectedSlug?: string;
+  lastQuote?: {
+    slug: string;
+    checkin: string;
+    checkout: string;
+    huespedes: number;
+    noches: number;
+    precioNoche: number;
+    limpieza: number;
+    total: number;
+  };
+  pendingConfirmation?: {
+    token: string;
+    slug: string;
+    checkin: string;
+    checkout: string;
+    huespedes: number;
+    noches: number;
+    total: number;
+    creadoEn: string;
+    turno: number;
+  };
+  lastReservationCode?: string;
+  lastIntent?: string;
+  awaitingName?: boolean;
+  draftName?: string;
+  pendingCancelCode?: string;
+  /** Turno en el que se preguntó la confirmación de cancelación. */
+  pendingCancelTurno?: number;
+};
+
+export type ToolMedia = { url: string; caption?: string };
+
+export type ToolResult = {
+  ok: boolean;
+  /** Texto que el modelo usa para redactar; incluye datos verificados. */
+  text: string;
+  /** Contenido estructurado para depuración / auditoría. */
+  data?: unknown;
+  /** Imágenes que el runtime debe enviar antes del texto. */
+  media?: ToolMedia[];
+  /** La conversación pasa a atención humana. */
+  handoff?: boolean;
+};
