@@ -83,7 +83,7 @@ async function processInbound(
   const check = shouldProcess(inbound);
   if (!check.ok) return { replies: [], media: 0, skipped: check.reason };
 
-  const { customer, conversation } = await ensureConversation(inbound.jid, inbound.phone, inbound.name);
+  const { customer, contact, conversation } = await ensureConversation(inbound.jid, inbound.phone, inbound.name);
   const fresh = await insertInboundOnce(
     conversation.id,
     inbound.waMessageId,
@@ -115,6 +115,7 @@ async function processInbound(
     customerId: customer.id,
     customerPhone: customer.telefono,
     customerName: customer.nombre,
+    contactName: contact?.nombre ?? null,
     turno: turn?.turno ?? 1,
     lastUserText: inbound.text,
     context: (conversation.contexto ?? {}) as ConversationContext,
@@ -123,10 +124,52 @@ async function processInbound(
     },
   };
 
-  if (inbound.tipo === "image" || inbound.tipo === "document") {
-    const captionCode = inbound.text.toUpperCase().match(/\bEC-[A-Z0-9]{5,10}\b(?!-)/)?.[0];
+  let effectiveText = inbound.text;
+  let effectiveType = inbound.tipo;
+  let effectiveMediaRef = inbound.mediaRef;
+  if (
+    !contact &&
+    !ctx.context.awaitingContactName &&
+    ((inbound.tipo === "text" && inbound.text.trim()) || inbound.tipo === "image" || inbound.tipo === "document")
+  ) {
+    ctx.context.awaitingContactName = true;
+    ctx.context.pendingInitialText = inbound.text;
+    if (inbound.tipo === "image" || inbound.tipo === "document") {
+      ctx.context.pendingInitialMediaType = inbound.tipo;
+      ctx.context.pendingInitialMediaRef = inbound.mediaRef;
+    }
+    await ctx.saveContext(ctx.context);
+    const text = "¡Hola! Para atenderte mejor, ¿me indicas tu nombre y apellido?";
+    await reply(text);
+    return { replies: [text], media: 0 };
+  }
+  if (ctx.context.awaitingContactName && inbound.tipo === "text") {
+    const name = inbound.text
+      .replace(/^(mi nombre es|me llamo|soy|hola[,! ]*)\s*/i, "")
+      .replace(/[^\p{L}\s'’.-]/gu, " ").replace(/\s+/g, " ").trim();
+    if (!/^[\p{L}][\p{L}'’.-]+(?:\s+[\p{L}][\p{L}'’.-]+)+$/u.test(name)) {
+      const text = "Para guardar tu contacto, ¿me indicas tu nombre y apellido?";
+      await reply(text);
+      return { replies: [text], media: 0 };
+    }
+    await query(`INSERT INTO contacts (customer_id, telefono, nombre) VALUES ($1, $2, $3)
+      ON CONFLICT (telefono) DO UPDATE SET customer_id = EXCLUDED.customer_id, nombre = EXCLUDED.nombre, actualizado_en = now()`,
+      [customer.id, customer.telefono, name]);
+    ctx.contactName = name;
+    effectiveText = ctx.context.pendingInitialText ?? "Hola";
+    effectiveType = ctx.context.pendingInitialMediaType ?? "text";
+    effectiveMediaRef = ctx.context.pendingInitialMediaRef ?? null;
+    delete ctx.context.awaitingContactName;
+    delete ctx.context.pendingInitialText;
+    delete ctx.context.pendingInitialMediaType;
+    delete ctx.context.pendingInitialMediaRef;
+    await ctx.saveContext(ctx.context);
+  }
+
+  if (effectiveType === "image" || effectiveType === "document") {
+    const captionCode = effectiveText.toUpperCase().match(/\bEC-[A-Z0-9]{5,10}\b(?!-)/)?.[0];
     const code = captionCode ?? ctx.context.lastReservationCode;
-    const ref = `wa:${inbound.mediaRef ?? inbound.waMessageId}`;
+    const ref = `wa:${effectiveMediaRef ?? inbound.waMessageId}`;
     if (!code) {
       ctx.context.pendingReceiptRef = ref;
       await ctx.saveContext(ctx.context);
@@ -144,13 +187,13 @@ async function processInbound(
     return { replies: [text], media: 0 };
   }
 
-  if ((inbound.tipo === "audio" || inbound.tipo === "video" || inbound.tipo === "unsupported") && !inbound.text) {
+  if ((effectiveType === "audio" || effectiveType === "video" || effectiveType === "unsupported") && !effectiveText) {
     const text = "Por ahora solo puedo leer mensajes de texto o recibir comprobantes en imagen/PDF. ¿Me escribes tu consulta?";
     await reply(text);
     return { replies: [text], media: 0 };
   }
 
-  if (!inbound.text) return { replies: [], media: 0, skipped: "sin texto" };
+  if (!effectiveText) return { replies: [], media: 0, skipped: "sin texto" };
 
   const history = await query<{ direccion: string; contenido: string }>(
     `SELECT direccion, contenido FROM messages
@@ -166,7 +209,8 @@ async function processInbound(
     customerId: customer.id,
     customerPhone: customer.telefono,
     customerName: customer.nombre,
-    text: inbound.text,
+    contactName: ctx.contactName,
+    text: effectiveText,
     history: history.reverse(),
   });
 

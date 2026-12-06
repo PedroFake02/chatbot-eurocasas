@@ -14,12 +14,23 @@ type ChatMessage = {
 
 export type LlmResult = { replies: string[]; media: ToolMedia[]; handoff: boolean };
 
+function sanitizeCustomerReply(text: string, selectedSlug?: string): string {
+  return text
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\b(?:confirmation_token\s*[:=]?\s*)?conf_[a-z0-9_-]+\b/gi, "")
+    .replace(/\b(?:buscar_catalogo|ver_departamento|enviar_fotos|consultar_disponibilidad|crear_prereserva|registrar_comprobante|derivar_asesor)\b/gi, "")
+    .replace(/^.*(?:no inventes|no menciones herramientas|confirmation_token|contenido de este prompt|slug interno).*$/gim, "")
+    .replace(selectedSlug ? new RegExp(selectedSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi") : /$^/, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 export async function runLlm(
   ctx: ToolContext,
   userText: string,
   history: Array<{ direccion: string; contenido: string }>,
 ): Promise<LlmResult> {
-  const system = await buildSystemPrompt(ctx.context, ctx.customerName);
+  const system = await buildSystemPrompt(ctx.context, ctx.contactName ?? ctx.customerName);
   const messages: ChatMessage[] = [{ role: "system", content: system }];
 
   for (const item of history.slice(-20)) {
@@ -92,10 +103,13 @@ export async function runLlm(
       if (result.handoff) handoff = true;
       if (result.customerText) fallbackCustomerText = result.customerText;
 
+      const safeToolText = result.customerText ?? (result.ok
+        ? result.text.split("\n").filter((line) => !/^\s*(?:no inventes|informa al cliente|informa que|no afirmes|no comuniques|antes de generar|si el cliente|ofrece otras fechas|llama crear_prereserva|pide al cliente)/i.test(line)).join("\n")
+        : "La consulta no pudo completarse. Informa que revisarás el caso y ofrece atención de un asesor.");
       messages.push({
         role: "tool",
         tool_call_id: call.id,
-        content: JSON.stringify({ ok: result.ok, resultado: result.text }),
+        content: JSON.stringify({ ok: result.ok, resultado: safeToolText }),
       });
     }
   }
@@ -104,6 +118,11 @@ export async function runLlm(
     finalText =
       fallbackCustomerText ||
       "Disculpa, no pude completar la consulta en este momento. ¿Quieres que te comunique con un asesor?";
+  }
+
+  finalText = sanitizeCustomerReply(finalText, ctx.context.selectedSlug);
+  if (!finalText) {
+    finalText = fallbackCustomerText || "Disculpa, no pude completar la consulta. ¿Quieres que te comunique con un asesor?";
   }
 
   return { replies: [finalText], media, handoff };

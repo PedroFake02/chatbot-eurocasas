@@ -53,7 +53,7 @@ export type ReservationStatus =
   | "rechazada";
 
 export type ConversationContext = {
-  lastCatalog?: Array<{ n: number; slug: string; nombre: string; distrito: string; precio: number }>;
+  lastCatalog?: Array<{ n: number; slug: string; nombre: string; distrito: string }>;
   selectedSlug?: string;
   lastQuote?: {
     slug: string;
@@ -87,6 +87,14 @@ export type ConversationContext = {
   pendingReceiptRef?: string;
   /** True justo después de crear una pre-reserva ofreciendo los métodos de pago. */
   pendingPaymentOffer?: boolean;
+  /** True mientras esperamos que un contacto nuevo indique su nombre al iniciar. */
+  awaitingContactName?: boolean;
+  /** Consulta inicial del cliente guardada mientras se solicita su nombre. */
+  pendingInitialText?: string;
+  pendingInitialMediaType?: "image" | "document";
+  pendingInitialMediaRef?: string | null;
+  /** El cliente pidió fotos; si aporta fechas en el siguiente mensaje, se prepara una cotización. */
+  awaitingPhotoQuote?: boolean;
 };
 
 export type ToolMedia = { url: string; caption?: string };

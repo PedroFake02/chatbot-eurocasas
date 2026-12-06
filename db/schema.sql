@@ -85,6 +85,17 @@ CREATE TABLE IF NOT EXISTS customers (
   creado_en   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Base de datos de contactos comerciales (nombre real, teléfono y fecha de ingreso).
+CREATE TABLE IF NOT EXISTS contacts (
+  id             BIGSERIAL PRIMARY KEY,
+  customer_id    BIGINT UNIQUE REFERENCES customers(id) ON DELETE CASCADE,
+  telefono       TEXT NOT NULL UNIQUE,
+  nombre         TEXT NOT NULL,
+  fecha_ingreso  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  actualizado_en TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_contacts_fecha ON contacts(fecha_ingreso DESC);
+
 CREATE TABLE IF NOT EXISTS conversations (
   id                BIGSERIAL PRIMARY KEY,
   customer_id       BIGINT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,

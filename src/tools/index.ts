@@ -16,6 +16,7 @@ export type ToolContext = {
   customerId: number;
   customerPhone: string;
   customerName: string | null;
+  contactName?: string | null;
   turno: number;
   lastUserText: string;
   context: ConversationContext;
@@ -83,7 +84,7 @@ function dayText(text: string | undefined, value: string | Date): string {
   return value;
 }
 
-function detailLines(apartment: Apartment): string {
+function detailLines(apartment: Apartment, lastUserText: string): string {
   const parts = [
     `${apartment.nombre} (${apartment.codigo}) — ${apartment.distrito}`,
     apartment.descripcion ? `Descripción: ${apartment.descripcion}` : "",
@@ -93,10 +94,12 @@ function detailLines(apartment: Apartment): string {
     apartment.banos ? `Baños: ${apartment.banos}` : "",
     apartment.amenidades.length ? `Servicios: ${apartment.amenidades.join(", ")}` : "",
     apartment.referencia ? `Referencia: ${apartment.referencia}` : "",
-    apartment.mapa_url ? `Ubicación (mapa): ${apartment.mapa_url}` : "",
-    apartment.web_url ? `Ficha con fotos en la web: ${apartment.web_url}` : "",
-    `Precio referencial: ${money(apartment.precio_base, apartment.moneda)} por noche`,
-    Number(apartment.limpieza) > 0 ? `Limpieza: ${money(apartment.limpieza, apartment.moneda)} por estadía` : "",
+    /precio|cuesta|tarifa|costo|limpieza/i.test(lastUserText)
+      ? `Precio referencial: ${money(apartment.precio_base, apartment.moneda)} por noche`
+      : "",
+    /limpieza/i.test(lastUserText) && Number(apartment.limpieza) > 0
+      ? `Limpieza: ${money(apartment.limpieza, apartment.moneda)} por estadía`
+      : "",
     `Estadía mínima: ${apartment.estadia_minima} noche(s)`,
   ];
   return parts.filter(Boolean).join("\n");
@@ -207,17 +210,13 @@ export async function buscarCatalogo(
     slug: apartment.slug,
     nombre: apartment.nombre,
     distrito: apartment.distrito,
-    precio: Number(apartment.precio_base),
   }));
   ctx.context.lastCatalog = catalog;
   await ctx.saveContext(ctx.context);
 
   const lines = rows.map(
     (apartment, index) =>
-      `${index + 1}. ${apartment.nombre} (${apartment.codigo}) — ${apartment.distrito} — ${money(
-        apartment.precio_base,
-        apartment.moneda,
-      )} por noche`,
+      `${index + 1}. ${apartment.nombre} (${apartment.codigo}) — ${apartment.distrito}`,
   );
 
   return {
@@ -237,7 +236,7 @@ export async function verDepartamento(ctx: ToolContext, args: { referencia?: str
     };
   }
   await saveSelected(ctx, apartment);
-  return { ok: true, text: detailLines(apartment), data: { slug: apartment.slug, codigo: apartment.codigo } };
+  return { ok: true, text: detailLines(apartment, ctx.lastUserText), data: { slug: apartment.slug, codigo: apartment.codigo } };
 }
 
 /* 3. Fotografías ----------------------------------------------------------- */
@@ -261,7 +260,7 @@ export async function enviarFotos(ctx: ToolContext, args: { referencia?: string 
 
   const media: ToolMedia[] = photos.map((photo, index) => ({
     url: photo.url,
-    caption: photo.descripcion ?? `${apartment.nombre} — foto ${index + 1}`,
+    caption: "",
   }));
 
   return {
@@ -311,7 +310,7 @@ export async function cotizar(
     quote.limpieza > 0 ? `Limpieza: ${money(quote.limpieza, apartment.moneda)}` : "",
     `Total: ${money(quote.total, apartment.moneda)}`,
     "",
-    "Es una cotización sujeta a disponibilidad. No incluye cargos no registrados ni descuentos: no los inventes.",
+    "La cotización está sujeta a disponibilidad y considera únicamente los cargos indicados.",
   ];
   return { ok: true, text: lines.filter(Boolean).join("\n"), data: quote };
 }

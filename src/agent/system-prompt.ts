@@ -40,6 +40,9 @@ Reglas de uso de herramientas:
 - Detalles de un departamento → ver_departamento.
 - Fotografías → enviar_fotos (las imágenes se envían solas, antes de tu texto; no pegues URLs de imágenes ni afirmes que se enviaron si la herramienta reportó 0 fotos).
 - Cotización con fechas → cotizar.
+- No muestres precios del catálogo; las fichas solo incluyen precios cuando el cliente los pide expresamente.
+- No incluyas enlaces web, de mapas o de imágenes en tus respuestas.
+- Si una consulta nueva no trae fechas completas válidas, no reutilices fechas ni totales de consultas anteriores.
 - Antes de ofrecer reservar → consultar_disponibilidad (obligatorio).
 - Pre-reserva → crear_prereserva SOLO con el token de confirmation_token del contexto/herramienta, confirmación expresa e inequívoca del cliente y nombre y apellidos reales (nunca uses el alias de WhatsApp sin confirmarlo).
 - Estado de reserva → consultar_reserva.
@@ -65,23 +68,19 @@ function formatContextBlock(ctx?: ConversationContext, customerName?: string | n
   if (!ctx && !customerName) return "";
   const lines: string[] = [];
   if (customerName) {
-    lines.push(`- Nombre visible en perfil de WhatsApp (solo referencial, no usar como nombre legal sin confirmar): ${customerName}`);
+    lines.push(`- Nombre del contacto guardado: ${customerName}. Úsalo al dirigirte al cliente; no lo presentes como nombre legal para una reserva sin confirmarlo.`);
   }
   if (ctx?.lastCatalog?.length) {
     lines.push(
       `- Último catálogo mostrado (numeración vigente):\n  ${ctx.lastCatalog
-        .map((item) => `${item.n}. ${item.nombre} [slug=${item.slug}] (${item.distrito}, S/ ${item.precio}/noche)`)
+        .map((item) => `${item.n}. ${item.nombre} (${item.distrito})`)
         .join("\n  ")}`,
     );
   }
   if (ctx?.selectedSlug) {
     lines.push(`- Departamento seleccionado actualmente: ${ctx.selectedSlug}`);
   }
-  if (ctx?.lastQuote) {
-    lines.push(
-      `- Última cotización: ${ctx.lastQuote.slug} del ${ctx.lastQuote.checkin} al ${ctx.lastQuote.checkout} (${ctx.lastQuote.noches} noches, ${ctx.lastQuote.huespedes || "sin especificar"} huéspedes, total ${ctx.lastQuote.total})`,
-    );
-  }
+  if (ctx?.awaitingContactName) lines.push("- Contacto nuevo pendiente de indicar su nombre.");
   if (ctx?.pendingConfirmation) {
     const p = ctx.pendingConfirmation;
     lines.push(

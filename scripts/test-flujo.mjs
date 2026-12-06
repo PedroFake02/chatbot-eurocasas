@@ -60,7 +60,20 @@ async function sim(phone, text, extra = {}) {
     throw new Error(`respuesta no JSON (${response.status}): ${body.slice(0, 200)}`);
   }
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${body.slice(0, 200)}`);
-  return { replies: json.replies ?? [], media: json.media ?? 0, skipped: json.skipped };
+  let result = { replies: json.replies ?? [], media: json.media ?? 0, skipped: json.skipped };
+  if (!extra.noContactAutofill && result.replies.some((line) => /indicas tu nombre y apellido/i.test(line))) {
+    const nameParams = new URLSearchParams({ phone, text: "María Pérez", nombre: extra.nombre ?? "Cliente Prueba" });
+    const namedResponse = await fetch(`${BASE}/admin/simular`, {
+      method: "POST",
+      headers: { Authorization: auth, Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+      body: nameParams,
+    });
+    const namedBody = await namedResponse.text();
+    const namedJson = JSON.parse(namedBody);
+    if (!namedResponse.ok) throw new Error(`HTTP ${namedResponse.status}: ${namedBody.slice(0, 200)}`);
+    result = { replies: namedJson.replies ?? [], media: namedJson.media ?? 0, skipped: namedJson.skipped };
+  }
+  return result;
 }
 
 async function webhook(payload, token) {
@@ -98,11 +111,40 @@ const sharedVars = {};
 /** Cada escenario es una conversación con un teléfono propio de esta corrida. */
 const SCENARIOS = [
   {
+    name: "0. Contacto nuevo pide nombre y retoma la consulta; contacto existente no repite la pregunta",
+    phone: phoneFor(0),
+    steps: [
+      { text: "Hola", noContactAutofill: true, expect: [/nombre y apellido/i] },
+      { text: "María Pérez", expect: [/departamentos disponibles/i] },
+      { text: "Muéstrame el catálogo", expect: [/departamentos disponibles/i], reject: [/S\/\s?\d/] },
+    ],
+  },
+  {
+    name: "0b. Fotografías sin oferta de cotización hasta recibir fechas; fechas simples cotizan",
+    phone: phoneFor(17),
+    steps: [
+      { text: "Hola", expect: [/departamentos disponibles/i] },
+      { text: "EC-LIN-606", expect: [/EC-LIN-606/i] },
+      { text: "fotos", expect: [/qué te parece/i], reject: [/cotiz/i], minMedia: 1 },
+      { text: "Del 10 al 13 de junio", expect: [/cotización|cotizacion|total/i] },
+    ],
+  },
+  {
+    name: "0c. Una cotización anterior no completa una consulta nueva sin fechas",
+    phone: phoneFor(18),
+    steps: [
+      { text: "Hola", expect: [/departamentos disponibles/i] },
+      { text: "EC-LIN-606", expect: [/EC-LIN-606/i] },
+      { text: `Cotiza del ${r1.start} al ${r1.end}`, expect: [/cotización|cotizacion/i, /total/i] },
+      { text: "Quiero cotizar", expect: [/fechas de ingreso y salida|indícame tus fechas/i], reject: [/total|2028-/i] },
+    ],
+  },
+  {
     name: "1. Catálogo y ficha por número",
     phone: phoneFor(1),
     steps: [
       { text: "Hola", expect: [/departamentos/i, /1\./, /Responde con el número|número/i] },
-      { text: "1", expect: [/S\/\s?\d/, /noche/i], reject: [/no aparece en la lista/i] },
+      { text: "1", expect: [/EC-|Lince|Miraflores|San Isidro/i], reject: [/S\/\s?\d/] },
     ],
   },
   {
@@ -128,7 +170,7 @@ const SCENARIOS = [
     steps: [
       { text: "fotos", expect: [/elige un departamento|cuál te interesa/i] },
       { text: "Quiero ver departamento en Lince", expect: [/Lince/i, /1\./], reject: [/elige un departamento/i] },
-      { text: "1", expect: [/S\/\s?\d/] },
+      { text: "1", expect: [/EC-|Lince|Miraflores|San Isidro/i], reject: [/S\/\s?\d/] },
       { text: "fotos", expect: [/foto|fotografías/i], minMedia: 1 },
     ],
   },
@@ -137,9 +179,9 @@ const SCENARIOS = [
     phone: phoneFor(5),
     steps: [
       { text: "Hola", expect: [/departamentos/i] },
-      { text: "EC-LIN-606", expect: [/S\/\s?\d/] },
+      { text: "EC-LIN-606", expect: [/EC-LIN-606/i], reject: [/S\/\s?\d/] },
       { text: "¿Tiene piscina y cochera?", expect: [/Piscina|Cochera/i] },
-      { text: "¿Cuál es su ubicación?", expect: [/Lince/i, /maps\.app\.goo\.gl|mapa/i] },
+      { text: "¿Cuál es su ubicación?", expect: [/Lince/i], reject: [/https?:\/\//i] },
       { text: "¿Cuánto es la limpieza y estadía mínima?", expect: [/60/, /3\s*noche/i] },
     ],
   },
@@ -148,7 +190,7 @@ const SCENARIOS = [
     phone: phoneFor(6),
     steps: [
       { text: "Hola", expect: [/departamentos/i] },
-      { text: "EC-LIN-606", expect: [/S\/\s?\d/] },
+      { text: "EC-LIN-606", expect: [/EC-LIN-606/i], reject: [/S\/\s?\d/] },
       { text: "Del 10 al 13 de enero para 2 personas", expect: [/disponibles|no están disponibles/i], reject: [/ya pasó/i] },
       { text: `Del ${r1.start} al ${r1.end} para 2 personas`, expect: [/disponibles|no están disponibles/i] },
     ],
@@ -158,7 +200,7 @@ const SCENARIOS = [
     phone: phoneFor(7),
     steps: [
       { text: "Hola", expect: [/departamentos/i] },
-      { text: "1", expect: [/S\/\s?\d/] },
+      { text: "1", expect: [/EC-|Lince|Miraflores|San Isidro/i], reject: [/S\/\s?\d/] },
       { text: "Somos 3 huéspedes", expect: [/capacidad máxima de 2/i, /asesor/i], reject: [/EC-[A-Z0-9]{5}/] },
     ],
   },
@@ -176,10 +218,12 @@ const SCENARIOS = [
     phone: phoneFor(9),
     steps: [
       { text: "Hola", expect: [/departamentos/i] },
-      { text: "1", expect: [/S\/\s?\d/] },
+      { text: "1", expect: [/EC-|Lince|Miraflores|San Isidro/i], reject: [/S\/\s?\d/] },
       { text: "Del 32 al 35 de diciembre de 2026", expect: [/no existe|formato|válid/i], reject: [/¡Buenas noticias!/] },
       { text: "Del 23 al 20 de diciembre de 2026", expect: [/posterior/i], reject: [/¡Buenas noticias!/] },
       { text: "Del 20 al 20 de diciembre de 2026", expect: [/posterior/i], reject: [/¡Buenas noticias!/] },
+      { text: "Del 10/11 al 12/11/2027", expect: [/mes en palabras/i] },
+      { text: `Del ${r1.start} al ${r1.end} para 2 personas`, expect: [/disponibles|no están disponibles/i] },
     ],
   },
   {
@@ -187,7 +231,7 @@ const SCENARIOS = [
     phone: phoneFor(10),
     steps: [
       { text: "Hola", expect: [/departamentos/i] },
-      { text: "EC-LIN-606", expect: [/S\/\s?\d/] },
+      { text: "EC-LIN-606", expect: [/EC-LIN-606/i], reject: [/S\/\s?\d/] },
       { text: `Del ${r1.start} al ${futureRange(dayOffset, 2).end} para 2 personas`, expect: [/mínim[oa]/i], reject: [/EC-[A-Z0-9]{5}/] },
     ],
   },
@@ -196,7 +240,7 @@ const SCENARIOS = [
     phone: phoneFor(11),
     steps: [
       { text: "Hola", expect: [/departamentos/i] },
-      { text: "EC-LIN-606", expect: [/S\/\s?\d/] },
+      { text: "EC-LIN-606", expect: [/EC-LIN-606/i], reject: [/S\/\s?\d/] },
       { text: "Sí", reject: [/EC-[A-Z0-9]{5,8}/] },
       { text: `Del ${r1.start} al ${r1.end} para 2 personas`, expect: [/disponibles/i] },
       { text: "No confirmo", reject: [/EC-[A-Z0-9]{5,8}/] },
@@ -210,7 +254,7 @@ const SCENARIOS = [
     saveCodeAs: "pendingPaymentCode",
     steps: [
       { text: "Hola", expect: [/departamentos/i] },
-      { text: "EC-LIN-606", expect: [/S\/\s?\d/] },
+      { text: "EC-LIN-606", expect: [/EC-LIN-606/i], reject: [/S\/\s?\d/] },
       { text: `Del ${r2.start} al ${r2.end} para 2 personas`, expect: [/disponibles/i] },
       { text: "Sí, Juan Pérez", expect: [/EC-[A-Z0-9]{5,8}/, /pre-reserva/i] },
       { text: "Sí", expect: [/Yape|Plin|BBVA/i] },
@@ -243,7 +287,7 @@ const SCENARIOS = [
     phone: phoneFor(15),
     steps: [
       { text: "Hola", expect: [/departamentos/i] },
-      { text: "EC-LIN-606", expect: [/S\/\s?\d/] },
+      { text: "EC-LIN-606", expect: [/EC-LIN-606/i], reject: [/S\/\s?\d/] },
       { text: `Del ${r3.start} al ${r3.end} para 2 personas`, expect: [/disponibles/i] },
       { text: "Sí, Ana Torres", expect: [/EC-[A-Z0-9]{5,8}/] },
       { text: "Quiero cancelar {code}", expect: [/pendiente de pago/i, /confirmas/i] },
@@ -298,7 +342,7 @@ async function main() {
       stepText = stepText.replace(/\{shared:([a-zA-Z0-9_]+)\}/g, (_, k) => sharedVars[k] ?? "");
       let outcome;
       try {
-        outcome = await sim(scenario.phone, stepText, { tipo: rawStep.tipo });
+        outcome = await sim(scenario.phone, stepText, { tipo: rawStep.tipo, noContactAutofill: rawStep.noContactAutofill });
       } catch (error) {
         check(`«${stepText || `[${rawStep.tipo}]`}»`, false, `excepción: ${error.message}`);
         continue;
@@ -325,8 +369,12 @@ async function main() {
   }
 
   console.log("\n17. Webhook de Evolution");
-  const wrong = await webhook(WEBHOOK_EVENT("WH-1"), "token-invalido");
-  check("token inválido devuelve 401", wrong.status === 401, `status=${wrong.status}`);
+  if (TOKEN) {
+    const wrong = await webhook(WEBHOOK_EVENT("WH-1"), "token-invalido");
+    check("token inválido devuelve 401", wrong.status === 401, `status=${wrong.status}`);
+  } else {
+    console.log("  ⚠️  WEBHOOK_TOKEN no definido: se omite la prueba de token inválido.");
+  }
 
   const garbage = await webhook({ event: "connection.update", data: {} }, TOKEN || undefined);
   check(

@@ -1,10 +1,21 @@
 import { query } from "../db.js";
 import { findApartment } from "../domain/availability.js";
-import { humanDate, humanTime, isStrictAffirmative, money, normalizeText, todayIso } from "../util.js";
+import { humanDate, humanTime, isIsoDate, isStrictAffirmative, money, normalizeText, todayIso } from "../util.js";
 import { runTool, type ToolContext } from "../tools/index.js";
 import type { Apartment, ToolMedia } from "../types.js";
 
 export type DemoResult = { replies: string[]; media: ToolMedia[]; handoff: boolean };
+
+function customerToolText(result: { ok: boolean; text: string; customerText?: string }): string {
+  if (result.customerText) return result.customerText;
+  const safeText = result.text
+    .split("\n")
+    .flatMap((line) => line.split(/(?<=\.)\s+/))
+    .filter((line) => !/^\s*(?:no inventes|informa al cliente|informa que|no afirmes|no comuniques|antes de generar|si el cliente|ofrece otras fechas|llama crear_prereserva|pide al cliente)/i.test(line))
+    .join("\n")
+    .trim();
+  return safeText || "No pude completar la consulta con la información disponible. ¿Quieres que te comunique con un asesor?";
+}
 
 const has = (text: string, pattern: RegExp): boolean => pattern.test(text);
 
@@ -125,10 +136,10 @@ function monthDates(raw: string): string[] {
 
 function parseDates(text: string): string[] {
   const iso = [...text.matchAll(/(\d{4}-\d{2}-\d{2})/g)].map((match) => match[1] as string);
-  if (iso.length >= 2) return iso.slice(0, 2);
+  if (iso.length >= 2) return iso.slice(0, 2).filter(isIsoDate).length === 2 ? iso.slice(0, 2) : [];
 
   const named = monthDates(text);
-  if (named.length === 2) return named;
+  if (named.length === 2) return named.every(isIsoDate) ? named : [];
 
   const today = todayIso();
   const currentYear = Number(today.slice(0, 4));
@@ -154,7 +165,12 @@ function parseDates(text: string): string[] {
       found.push(candidate);
     }
   }
-  return found;
+  return found.length === 2 && found.every(isIsoDate) ? found : [];
+}
+
+function mentionsDates(text: string): boolean {
+  const msg = normalizeText(text);
+  return /\b\d{4}-\d{1,2}-\d{1,2}\b|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{1,2}\s*(?:al|hasta|y)\s*\d{1,2}\s*(?:de\s+)?(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|setiembre|septiembre|octubre|noviembre|diciembre)\b/.test(msg);
 }
 
 function guestsFrom(raw: string, fallback = 1): { explicit: number | null; effective: number } {
@@ -269,7 +285,6 @@ function specificApartmentInfo(apartment: Apartment, msg: string): string | null
     return [
       `${apartment.nombre} (${apartment.codigo}) está en ${apartment.distrito}.`,
       apartment.referencia ? `Referencia: ${apartment.referencia}` : "",
-      apartment.mapa_url ? `Ubicación en el mapa: ${apartment.mapa_url}` : "",
       "",
       "¿Te gustaría ver las fotos o consultar disponibilidad para tus fechas?",
     ]
@@ -285,10 +300,13 @@ function specificApartmentInfo(apartment: Apartment, msg: string): string | null
     ].join("\n");
   }
   if (has(msg, /limpieza|estadia minima|minimo|noches|tarifa|precio|cuesta|capacidad|cuantas personas/)) {
+    const asksPrice = has(msg, /tarifa|precio|cuesta|cuanto|costo/);
     return [
       `Condiciones de ${apartment.nombre} (${apartment.codigo}):`,
-      `Precio referencial: ${money(apartment.precio_base, apartment.moneda)} por noche`,
-      Number(apartment.limpieza) > 0 ? `Limpieza: ${money(apartment.limpieza, apartment.moneda)} por estadía` : "",
+      asksPrice ? `Precio referencial: ${money(apartment.precio_base, apartment.moneda)} por noche` : "",
+      has(msg, /limpieza/) && Number(apartment.limpieza) > 0
+        ? `Limpieza: ${money(apartment.limpieza, apartment.moneda)} por estadía`
+        : "",
       `Estadía mínima: ${apartment.estadia_minima} noche(s)`,
       `Capacidad máxima: ${Math.min(2, apartment.capacidad)} huéspedes`,
       "",
@@ -313,6 +331,27 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
   const selected = ctx.context.selectedSlug ?? null;
   const emptyMedia: ToolMedia[] = [];
 
+  if (mentionsDates(text) && dates.length === 0) {
+    return { replies: ["Esas fechas no son válidas. ¿Me indicas el ingreso y la salida con el mes escrito (por ejemplo, del 10 al 13 de junio)?"], media: emptyMedia, handoff: false };
+  }
+  if (dates.length === 2 && dates[1]! <= dates[0]!) {
+    return { replies: ["La fecha de salida debe ser posterior a la fecha de ingreso. ¿Qué fechas deseas consultar?"], media: emptyMedia, handoff: false };
+  }
+  if (ctx.context.awaitingPhotoQuote && dates.length === 2 && !has(msg, /disponib|reserv|apartar|separar/)) {
+    delete ctx.context.awaitingPhotoQuote;
+    const result = await runTool(ctx, "cotizar", { checkin: dates[0], checkout: dates[1] });
+    return { replies: [customerToolText(result)], media: emptyMedia, handoff: Boolean(result.handoff) };
+  }
+  if (ctx.context.awaitingPhotoQuote && !mentionsDates(text) && !has(msg, /foto|imagen/)) {
+    delete ctx.context.awaitingPhotoQuote;
+    await ctx.saveContext(ctx.context);
+  }
+  if (/\b\d{1,2}\/\d{1,2}\b/.test(text)) {
+    const slashDates = [...text.matchAll(/\b(\d{1,2})\/(\d{1,2})\b/g)];
+    if (slashDates.some((m) => Number(m[1]) <= 12 && Number(m[2]) <= 12)) {
+      return { replies: ["Para evitar confusiones con el formato, ¿me escribes las fechas con el mes en palabras? Por ejemplo: del 10 al 13 de junio."], media: emptyMedia, handoff: false };
+    }
+  }
   const askAdvisor = async (motivo: string): Promise<DemoResult> => {
     await runTool(ctx, "derivar_asesor", { motivo });
     return {
@@ -334,7 +373,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
         replies: [
           result.ok
             ? `Recibí tu comprobante para la pre-reserva ${code}. Queda pendiente de validación; te confirmo por aquí en cuanto el pago sea aprobado.`
-            : (result.customerText ?? result.text),
+            : customerToolText(result),
         ],
         media: emptyMedia,
         handoff: Boolean(result.handoff),
@@ -381,7 +420,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
         replies: [
           result.ok
             ? `Listo, tu pre-reserva ${pendiente} quedó cancelada. Si deseas, puedo ayudarte a buscar nuevas fechas.`
-            : (result.customerText ?? result.text),
+            : customerToolText(result),
         ],
         media: emptyMedia,
         handoff: Boolean(result.handoff),
@@ -472,7 +511,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     const result = await runTool(ctx, "consultar_reserva", { codigo: targetCode });
     const data = result.data as { statusText?: string } | undefined;
     return {
-      replies: [data?.statusText ?? result.customerText ?? result.text],
+      replies: [data?.statusText ?? customerToolText(result)],
       media: emptyMedia,
       handoff: Boolean(result.handoff),
     };
@@ -491,8 +530,12 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
         handoff: true,
       };
     }
+    if (result.media?.length && dates.length === 0) {
+      ctx.context.awaitingPhotoQuote = true;
+      await ctx.saveContext(ctx.context);
+    }
     return {
-      replies: [`${result.text}\n\nCuando realices el pago, envíame la foto o PDF del comprobante por aquí indicando tu código de pre-reserva.`],
+      replies: [`${customerToolText(result)}\n\nCuando realices el pago, envíame la foto o PDF del comprobante por aquí indicando tu código de pre-reserva.`],
       media: emptyMedia,
       handoff: false,
     };
@@ -514,7 +557,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
       huespedes: guests.explicit,
     });
     if (!result.ok) {
-      return { replies: [result.customerText ?? result.text], media: emptyMedia, handoff: Boolean(result.handoff) };
+      return { replies: [customerToolText(result)], media: emptyMedia, handoff: Boolean(result.handoff) };
     }
     const data = result.data as { available?: boolean; noches?: number; total?: number } | undefined;
     if (data?.available === false) {
@@ -542,10 +585,17 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     if (!result.ok) {
       return { replies: ["Primero elige un departamento del catálogo y te envío sus fotos. ¿Cuál te interesa?"], media: emptyMedia, handoff: false };
     }
+    if (result.media?.length && dates.length === 2 && !has(msg, /disponib|reserv|apartar|separar/)) {
+      const quote = await runTool(ctx, "cotizar", { checkin: dates[0], checkout: dates[1] });
+      delete ctx.context.awaitingPhotoQuote;
+      return { replies: [customerToolText(quote)], media: result.media, handoff: Boolean(quote.handoff) };
+    }
     return {
       replies: [
         result.media?.length
-          ? "Aquí tienes las fotografías del departamento. ¿Quieres que te pase la cotización o verifique disponibilidad para tus fechas?"
+          ? (dates.length === 2
+              ? "Aquí tienes las fotografías. ¿Quieres que revise la cotización para esas fechas?"
+              : "Aquí tienes las fotografías. ¿Qué te parece el departamento?")
           : "Por el momento no tengo fotografías disponibles de ese departamento, pero puedo darte todos sus detalles. ¿Te los comparto?",
       ],
       media: result.media ?? emptyMedia,
@@ -638,11 +688,11 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
       checkin: dates[0] as string,
       checkout: dates[1] as string,
     });
-    if (!result.ok) return { replies: [result.text], media: emptyMedia, handoff: false };
+    if (!result.ok) return { replies: [customerToolText(result)], media: emptyMedia, handoff: false };
     const quote = result.data as
       | { noches: number; precioNoche: number; subtotalNoches?: number; limpieza: number; total: number }
       | undefined;
-    if (!quote) return { replies: [result.text], media: emptyMedia, handoff: false };
+    if (!quote) return { replies: [customerToolText(result)], media: emptyMedia, handoff: false };
     const subtotal = quote.subtotalNoches ?? quote.noches * quote.precioNoche;
     return {
       replies: [
@@ -673,7 +723,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     });
     const data = result.data as { available?: boolean; noches?: number; total?: number } | undefined;
     if (!result.ok) {
-      return { replies: [result.customerText ?? result.text], media: emptyMedia, handoff: Boolean(result.handoff) };
+      return { replies: [customerToolText(result)], media: emptyMedia, handoff: Boolean(result.handoff) };
     }
     if (data?.available === false) {
       return {
@@ -684,12 +734,9 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
         handoff: false,
       };
     }
-    const total = data?.total ? money(data.total) : "";
     return {
       replies: [
-        `¡Buenas noticias! Las fechas están disponibles (${data?.noches ?? "varias"} noches${
-          total ? `, total ${total}` : ""
-        }).\n\n¿Confirmas la pre-reserva? Responde «Sí, tu nombre y apellidos» y la genero.`,
+        `¡Buenas noticias! Las fechas están disponibles (${data?.noches ?? "varias"} noches). ¿Quieres que te prepare la cotización?`,
       ],
       media: emptyMedia,
       handoff: false,
@@ -735,7 +782,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     const result = await runTool(ctx, "ver_departamento", { referencia: code });
     if (result.ok) {
       return {
-        replies: [`${result.text}\n\n¿Te envío las fotos o consultamos disponibilidad para tus fechas?`],
+        replies: [`${customerToolText(result)}\n\n¿Te envío las fotos o consultamos disponibilidad para tus fechas?`],
         media: emptyMedia,
         handoff: false,
       };
@@ -755,7 +802,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     const result = await runTool(ctx, "ver_departamento", { referencia: chosenNumber });
     if (result.ok) {
       return {
-        replies: [`${result.text}\n\n¿Te envío las fotos o consultamos disponibilidad para tus fechas?`],
+        replies: [`${customerToolText(result)}\n\n¿Te envío las fotos o consultamos disponibilidad para tus fechas?`],
         media: emptyMedia,
         handoff: false,
       };
@@ -771,7 +818,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
   const district = await districtIn(msg);
   if (district) {
     const result = await runTool(ctx, "buscar_catalogo", { distrito: district });
-    const data = result.data as { catalog?: Array<{ n: number; nombre: string; distrito: string; precio: number }>; total?: number } | undefined;
+    const data = result.data as { catalog?: Array<{ n: number; nombre: string; distrito: string }> ; total?: number } | undefined;
     if (!data?.catalog?.length) {
       return {
         replies: [
@@ -781,7 +828,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
         handoff: false,
       };
     }
-    const lines = data.catalog.map((item) => `${item.n}. ${item.nombre} — ${item.distrito} — ${money(item.precio)} por noche`);
+    const lines = data.catalog.map((item) => `${item.n}. ${item.nombre} — ${item.distrito}`);
     return {
       replies: [
         `Estos son los departamentos disponibles en ${district}:\n\n${lines.join("\n")}\n\n¿Te gustaría más detalles de alguno? Responde con el número.`,
@@ -794,11 +841,11 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
   // 18. Catálogo general o saludo inicial
   if (has(msg, /catalogo|departamento|opciones|disponibles|hola|buenas|buenos dias|buenas tardes|buenas noches|informacion|info/)) {
     const result = await runTool(ctx, "buscar_catalogo", {});
-    const data = result.data as { catalog?: Array<{ n: number; nombre: string; distrito: string; precio: number }> } | undefined;
+    const data = result.data as { catalog?: Array<{ n: number; nombre: string; distrito: string }> } | undefined;
     if (!data?.catalog?.length) {
       return { replies: ["No hay departamentos disponibles para mostrar en este momento. ¿Quieres que te comunique con un asesor?"], media: emptyMedia, handoff: false };
     }
-    const lines = data.catalog.map((item) => `${item.n}. ${item.nombre} — ${item.distrito} — ${money(item.precio)} por noche`);
+    const lines = data.catalog.map((item) => `${item.n}. ${item.nombre} — ${item.distrito}`);
     const saludo = has(msg, /hola|buenas|buenos/) ? "¡Hola! Bienvenido a EUROCASAS. " : "";
     return {
       replies: [

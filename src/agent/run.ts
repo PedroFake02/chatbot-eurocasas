@@ -12,6 +12,7 @@ export type AgentTurnInput = {
   customerId: number;
   customerPhone: string;
   customerName: string | null;
+  contactName: string | null;
   text: string;
   history: Array<{ direccion: string; contenido: string }>;
 };
@@ -39,6 +40,7 @@ export async function runAgent(input: AgentTurnInput): Promise<AgentTurnOutput> 
     customerId: input.customerId,
     customerPhone: input.customerPhone,
     customerName: input.customerName,
+    contactName: input.contactName,
     turno: input.turno,
     lastUserText: input.text,
     context,
@@ -123,8 +125,23 @@ export async function ensureConversation(jid: string, phone: string, name: strin
   );
   if (!conversation) throw new Error("No se pudo registrar la conversación");
 
+  const contact = await one<{ id: number; nombre: string; telefono: string; fecha_ingreso: string }>(
+    `SELECT id, nombre, telefono, fecha_ingreso::text AS fecha_ingreso
+       FROM contacts
+      WHERE customer_id = $1 OR telefono = $2
+      LIMIT 1`,
+    [customer.id, customer.telefono],
+  );
+  if (contact) {
+    await query(`UPDATE contacts SET customer_id = COALESCE(customer_id, $1) WHERE id = $2`, [
+      customer.id,
+      contact.id,
+    ]);
+  }
+
   return {
     customer,
+    contact,
     conversation: {
       ...conversation,
       contexto: (conversation.contexto ?? {}) as ConversationContext,
