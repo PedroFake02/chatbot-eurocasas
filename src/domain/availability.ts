@@ -199,6 +199,77 @@ export async function checkAvailability(
   return { available: true, verified: true, sources: sources.map((source) => source.fuente) };
 }
 
+export type NearbyAvailableRange = {
+  checkin: string;
+  checkout: string;
+  relation: "antes" | "después";
+};
+
+/** Busca la primera estadía libre antes y después, validando cada opción con el mismo calendario consolidado. */
+export async function findNearbyAvailableRanges(
+  apartment: Apartment,
+  checkin: string,
+  checkout: string,
+  guests: number,
+  maxDays = 90,
+): Promise<NearbyAvailableRange[]> {
+  if (!isIsoDate(checkin) || !isIsoDate(checkout) || checkout <= checkin) return [];
+  const nights = nightsBetween(checkin, checkout);
+  if (nights < 1) return [];
+
+  const found: NearbyAvailableRange[] = [];
+  let beforeDone = false;
+  let afterDone = false;
+  let beforeVerifiable = true;
+  let afterVerifiable = true;
+
+  for (let offset = 1; offset <= maxDays && (!beforeDone || !afterDone); offset += 1) {
+    const candidates: Array<{ relation: "antes" | "después"; checkin: string; checkout: string }> = [];
+    const beforeCheckin = addDaysIso(checkin, -offset);
+    const beforeCheckout = addDaysIso(checkout, -offset);
+    if (!beforeDone && beforeCheckin >= todayIso()) {
+      candidates.push({ relation: "antes", checkin: beforeCheckin, checkout: beforeCheckout });
+    } else if (beforeCheckin < todayIso()) {
+      beforeDone = true;
+    }
+    if (!afterDone) {
+      candidates.push({
+        relation: "después",
+        checkin: addDaysIso(checkin, offset),
+        checkout: addDaysIso(checkout, offset),
+      });
+    }
+
+    for (const candidate of candidates) {
+      const quote = await quoteStay(apartment, candidate.checkin, candidate.checkout);
+      if ("error" in quote) continue;
+      const availability = await checkAvailability(
+        apartment,
+        candidate.checkin,
+        candidate.checkout,
+        guests,
+      );
+      if (!availability.verified) {
+        if (candidate.relation === "antes") {
+          beforeDone = true;
+          beforeVerifiable = false;
+        } else {
+          afterDone = true;
+          afterVerifiable = false;
+        }
+      } else if (availability.available) {
+        found.push(candidate);
+        if (candidate.relation === "antes") beforeDone = true;
+        else afterDone = true;
+      }
+    }
+  }
+
+  return found.filter((range) =>
+    range.relation === "antes" ? beforeVerifiable : afterVerifiable,
+  );
+}
+
 export async function activeReservationForApartment(apartmentId: number): Promise<{ codigo: string } | null> {
   return one<{ codigo: string }>(
     `SELECT codigo FROM reservations

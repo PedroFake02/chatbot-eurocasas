@@ -1,6 +1,6 @@
 import { one, query, withApartmentLock } from "../db.js";
 import { config } from "../config.js";
-import { checkAvailability, findApartment, quoteStay } from "../domain/availability.js";
+import { checkAvailability, findApartment, findNearbyAvailableRanges, quoteStay } from "../domain/availability.js";
 import { humanDate, humanTime, isStrictAffirmative, money, normalizeText, reservationCode } from "../util.js";
 import type {
   Apartment,
@@ -377,11 +377,24 @@ export async function consultarDisponibilidad(
     };
   }
   if (!availability.available) {
+    const alternatives = await findNearbyAvailableRanges(apartment, args.checkin, args.checkout, guests);
+    const suggestions = alternatives.map(
+      (range) =>
+        `${range.relation === "antes" ? "Antes" : "Después"}: ingreso ${humanDate(range.checkin)} y salida ${humanDate(range.checkout)}.`,
+    );
+    const customerText = [
+      `El departamento está ocupado para las fechas solicitadas (${humanDate(args.checkin)} al ${humanDate(args.checkout)}).`,
+      suggestions.length
+        ? `Las fechas libres más cercanas para una estadía de ${quote.noches} noches son:\n${suggestions.join("\n")}`
+        : "No encontré fechas cercanas libres que pudiera verificar en el calendario.",
+      "¿Alguna de estas opciones te sirve?",
+    ].join("\n\n");
     await ctx.saveContext(ctx.context);
     return {
       ok: true,
-      text: `No disponible: ${availability.reason ?? "fechas ocupadas"}. Ofrece otras fechas o departamentos; no generes pre-reserva.`,
-      data: availability,
+      text: `Fechas ocupadas (${availability.reason ?? "calendario consolidado"}). No continúes con una pre-reserva. Alternativas de calendario verificadas:\n${suggestions.join("\n")}`,
+      customerText,
+      data: { ...availability, alternatives },
     };
   }
 

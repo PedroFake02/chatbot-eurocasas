@@ -257,6 +257,7 @@ const SCENARIOS = [
       { text: "EC-LIN-606", expect: [/EC-LIN-606/i], reject: [/S\/\s?\d/] },
       { text: `Del ${r2.start} al ${r2.end} para 2 personas`, expect: [/disponibles/i] },
       { text: "Sí, Juan Pérez", expect: [/EC-[A-Z0-9]{5,8}/, /pre-reserva/i] },
+      { text: `¿Está disponible EC-LIN-606 del ${r2.start} al ${r2.end}?`, phone: phoneFor(19), expect: [/está ocupado/i, /Antes:|Después:/i] },
       { text: "Sí", expect: [/Yape|Plin|BBVA/i] },
       { text: "", tipo: "image", expect: [/comprobante/i, /validación|revisión/i] },
       { text: "¿Cómo va mi pago?", expect: [/revisión|pendiente de validación/i] },
@@ -342,7 +343,7 @@ async function main() {
       stepText = stepText.replace(/\{shared:([a-zA-Z0-9_]+)\}/g, (_, k) => sharedVars[k] ?? "");
       let outcome;
       try {
-        outcome = await sim(scenario.phone, stepText, { tipo: rawStep.tipo, noContactAutofill: rawStep.noContactAutofill });
+        outcome = await sim(rawStep.phone ?? scenario.phone, stepText, { tipo: rawStep.tipo, noContactAutofill: rawStep.noContactAutofill });
       } catch (error) {
         check(`«${stepText || `[${rawStep.tipo}]`}»`, false, `excepción: ${error.message}`);
         continue;

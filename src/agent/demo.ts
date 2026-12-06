@@ -562,7 +562,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     const data = result.data as { available?: boolean; noches?: number; total?: number } | undefined;
     if (data?.available === false) {
       return {
-        replies: ["Esas fechas no están disponibles para el departamento seleccionado. ¿Probamos con otras fechas?"],
+        replies: [result.customerText ?? "El departamento está ocupado para esas fechas. ¿Qué otras fechas deseas consultar?"],
         media: emptyMedia,
         handoff: false,
       };
@@ -728,7 +728,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     if (data?.available === false) {
       return {
         replies: [
-          "Esas fechas no están disponibles para el departamento seleccionado. ¿Quieres que consulte otras fechas o te muestre otras opciones?",
+          result.customerText ?? "El departamento está ocupado para esas fechas. ¿Qué otras fechas deseas consultar?",
         ],
         media: emptyMedia,
         handoff: false,

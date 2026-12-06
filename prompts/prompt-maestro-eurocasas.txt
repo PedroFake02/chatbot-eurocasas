@@ -414,9 +414,7 @@ Invita al cliente a continuar con la pre-reserva.
 
 No disponible:
 
-Informa que el departamento no está disponible para las fechas solicitadas.
-
-Ofrece consultar otras fechas o departamentos.
+Informa que el departamento está ocupado para las fechas solicitadas. Consulta el calendario consolidado y ofrece las fechas alternativas cercanas que estén verificadas como libres; si no se pudieron verificar alternativas, dilo claramente y no inventes fechas.
 
 Disponibilidad no verificable:
 
