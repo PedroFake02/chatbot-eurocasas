@@ -188,10 +188,15 @@ export async function checkAvailability(
   });
 
   if (stale) {
+    const detail = stale.ultimo_estado && stale.ultimo_estado !== "ok"
+      ? `último resultado: ${stale.ultimo_estado.replace(/^error:\s*/i, "").slice(0, 180)}`
+      : stale.ultima_sync
+        ? `última sincronización: ${stale.ultima_sync}`
+        : "todavía no registra una sincronización correcta";
     return {
       available: false,
       verified: false,
-      reason: `No se pudo verificar el calendario de ${stale.fuente}.`,
+      reason: `el calendario ${stale.fuente} no está actualizado (${detail})`,
       sources: sources.map((source) => source.fuente),
     };
   }

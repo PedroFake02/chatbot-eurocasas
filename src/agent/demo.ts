@@ -283,32 +283,32 @@ async function districtIn(msg: string): Promise<string | null> {
 function specificApartmentInfo(apartment: Apartment, msg: string): string | null {
   if (has(msg, /ubicacion|direccion|donde queda|mapa|como llegar|referencia/)) {
     return [
-      `${apartment.nombre} (${apartment.codigo}) está en ${apartment.distrito}.`,
+      `📍 *${apartment.nombre}* · ${apartment.codigo} está en ${apartment.distrito}.`,
       apartment.referencia ? `Referencia: ${apartment.referencia}` : "",
       "",
-      "¿Te gustaría ver las fotos o consultar disponibilidad para tus fechas?",
+      "¿Te gustaría ver las fotos o revisar fechas? 😊",
     ]
       .filter(Boolean)
       .join("\n");
   }
   if (has(msg, /servicio|amenidad|equipamiento|incluye|tiene|wifi|piscina|cochera|estacionamiento|gimnasio|lavaseca|cocina|balcon/)) {
     return [
-      `Servicios confirmados de ${apartment.nombre} (${apartment.codigo}):`,
-      apartment.amenidades.length ? apartment.amenidades.join(", ") : "Sin detalle adicional registrado.",
+      `✨ *${apartment.nombre}* · ${apartment.codigo}`,
+      apartment.amenidades.length ? `Servicios: ${apartment.amenidades.slice(0, 8).join(" · ")}` : "Sin detalle adicional registrado.",
       "",
-      "¿Quieres cotizar tus fechas o consultar disponibilidad?",
+      "¿Quieres ver fotos o revisar disponibilidad para tus fechas? 😊",
     ].join("\n");
   }
   if (has(msg, /limpieza|estadia minima|minimo|noches|tarifa|precio|cuesta|capacidad|cuantas personas/)) {
     const asksPrice = has(msg, /tarifa|precio|cuesta|cuanto|costo/);
     return [
-      `Condiciones de ${apartment.nombre} (${apartment.codigo}):`,
+      `ℹ️ *${apartment.nombre}* · ${apartment.codigo}`,
       asksPrice ? `Precio referencial: ${money(apartment.precio_base, apartment.moneda)} por noche` : "",
       has(msg, /limpieza/) && Number(apartment.limpieza) > 0
         ? `Limpieza: ${money(apartment.limpieza, apartment.moneda)} por estadía`
         : "",
-      `Estadía mínima: ${apartment.estadia_minima} noche(s)`,
-      `Capacidad máxima: ${Math.min(2, apartment.capacidad)} huéspedes`,
+      `🌙 Estadía mínima: ${apartment.estadia_minima} noche(s)`,
+      `👥 Capacidad máxima: ${Math.min(2, apartment.capacidad)} huéspedes`,
       "",
       "Si me indicas tus fechas de ingreso y salida, te calculo la cotización exacta.",
     ]
@@ -818,7 +818,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
   const district = await districtIn(msg);
   if (district) {
     const result = await runTool(ctx, "buscar_catalogo", { distrito: district });
-    const data = result.data as { catalog?: Array<{ n: number; nombre: string; distrito: string }> ; total?: number } | undefined;
+    const data = result.data as { catalog?: Array<{ n: number; nombre: string; distrito: string; codigo?: string; destacados?: string[] }> ; total?: number } | undefined;
     if (!data?.catalog?.length) {
       return {
         replies: [
@@ -828,10 +828,10 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
         handoff: false,
       };
     }
-    const lines = data.catalog.map((item) => `${item.n}. ${item.nombre} — ${item.distrito}`);
+    const lines = data.catalog.map((item) => `${item.n}. ${item.codigo ? `${item.codigo} · ` : ""}${item.nombre} — ${item.distrito}${item.destacados?.length ? ` · ${item.destacados.join(" · ")}` : ""}`);
     return {
       replies: [
-        `Estos son los departamentos disponibles en ${district}:\n\n${lines.join("\n")}\n\n¿Te gustaría más detalles de alguno? Responde con el número.`,
+        `🏠 Opciones disponibles en ${district}:\n\n${lines.join("\n")}\n\n¿Cuál te gustaría conocer? Responde con el número o código. 😊`,
       ],
       media: emptyMedia,
       handoff: false,
@@ -841,15 +841,15 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
   // 18. Catálogo general o saludo inicial
   if (has(msg, /catalogo|departamento|opciones|disponibles|hola|buenas|buenos dias|buenas tardes|buenas noches|informacion|info/)) {
     const result = await runTool(ctx, "buscar_catalogo", {});
-    const data = result.data as { catalog?: Array<{ n: number; nombre: string; distrito: string }> } | undefined;
+    const data = result.data as { catalog?: Array<{ n: number; nombre: string; distrito: string; codigo?: string; destacados?: string[] }> } | undefined;
     if (!data?.catalog?.length) {
       return { replies: ["No hay departamentos disponibles para mostrar en este momento. ¿Quieres que te comunique con un asesor?"], media: emptyMedia, handoff: false };
     }
-    const lines = data.catalog.map((item) => `${item.n}. ${item.nombre} — ${item.distrito}`);
-    const saludo = has(msg, /hola|buenas|buenos/) ? "¡Hola! Bienvenido a EUROCASAS. " : "";
+    const lines = data.catalog.map((item) => `${item.n}. ${item.codigo ? `${item.codigo} · ` : ""}${item.nombre} — ${item.distrito}${item.destacados?.length ? ` · ${item.destacados.join(" · ")}` : ""}`);
+    const saludo = has(msg, /hola|buenas|buenos/) ? "¡Hola! 👋 Bienvenido/a a EUROCASAS.\n\n" : "🏠 ";
     return {
       replies: [
-        `${saludo}Estos son nuestros departamentos disponibles:\n\n${lines.join("\n")}\n\n¿Cuál te gustaría conocer? Responde con el número o pregúntame por un distrito.`,
+        `${saludo}Estos son nuestros departamentos disponibles:\n\n${lines.join("\n")}\n\n¿Cuál te gustaría conocer? Responde con el número o código, o dime un distrito. 😊`,
       ],
       media: emptyMedia,
       handoff: false,

@@ -86,23 +86,32 @@ function dayText(text: string | undefined, value: string | Date): string {
 
 function detailLines(apartment: Apartment, lastUserText: string): string {
   const parts = [
-    `${apartment.nombre} (${apartment.codigo}) — ${apartment.distrito}`,
-    apartment.descripcion ? `Descripción: ${apartment.descripcion}` : "",
-    `Capacidad máxima: ${apartment.capacidad} huéspedes`,
-    apartment.habitaciones ? `Habitaciones: ${apartment.habitaciones}` : "",
-    apartment.camas ? `Camas: ${apartment.camas}` : "",
-    apartment.banos ? `Baños: ${apartment.banos}` : "",
-    apartment.amenidades.length ? `Servicios: ${apartment.amenidades.join(", ")}` : "",
-    apartment.referencia ? `Referencia: ${apartment.referencia}` : "",
+    `🏠 *${apartment.nombre}* · ${apartment.codigo} · ${apartment.distrito}`,
+    apartment.descripcion ? `✨ ${apartment.descripcion}` : "",
+    `👥 Hasta ${apartment.capacidad} huéspedes${apartment.habitaciones ? ` · 🛏️ ${apartment.habitaciones} habitación(es)` : ""}${apartment.camas ? ` · ${apartment.camas} cama(s)` : ""}${apartment.banos ? ` · 🚿 ${apartment.banos} baño(s)` : ""}`,
+    apartment.amenidades.length ? `🌟 ${apartment.amenidades.slice(0, 7).join(" · ")}` : "",
+    apartment.referencia ? `📍 ${apartment.referencia}` : "",
     /precio|cuesta|tarifa|costo|limpieza/i.test(lastUserText)
       ? `Precio referencial: ${money(apartment.precio_base, apartment.moneda)} por noche`
       : "",
     /limpieza/i.test(lastUserText) && Number(apartment.limpieza) > 0
       ? `Limpieza: ${money(apartment.limpieza, apartment.moneda)} por estadía`
       : "",
-    `Estadía mínima: ${apartment.estadia_minima} noche(s)`,
+    `🌙 Estadía mínima: ${apartment.estadia_minima} noche(s)`,
   ];
   return parts.filter(Boolean).join("\n");
+}
+
+function catalogHighlights(apartment: Apartment): string[] {
+  const features = apartment.amenidades.join(" ").toLocaleLowerCase("es");
+  const labels: Array<[RegExp, string]> = [
+    [/piscina/, "piscina"],
+    [/cochera|estacionamiento/, "cochera"],
+    [/balc[oó]n/, "balcón"],
+    [/gimnasio/, "gimnasio"],
+    [/terraza/, "terraza"],
+  ];
+  return labels.filter(([pattern]) => pattern.test(features)).slice(0, 2).map(([, label]) => label);
 }
 
 async function expireIfNeeded<T extends Reservation>(reservation: T): Promise<T> {
@@ -210,14 +219,16 @@ export async function buscarCatalogo(
     slug: apartment.slug,
     nombre: apartment.nombre,
     distrito: apartment.distrito,
+    codigo: apartment.codigo,
+    destacados: catalogHighlights(apartment),
   }));
   ctx.context.lastCatalog = catalog;
   await ctx.saveContext(ctx.context);
 
-  const lines = rows.map(
-    (apartment, index) =>
-      `${index + 1}. ${apartment.nombre} (${apartment.codigo}) — ${apartment.distrito}`,
-  );
+  const lines = rows.map((apartment, index) => {
+    const highlights = catalogHighlights(apartment);
+    return `${index + 1}. ${apartment.codigo} · ${apartment.nombre} — ${apartment.distrito}${highlights.length ? ` · ${highlights.join(" · ")}` : ""}`;
+  });
 
   return {
     ok: true,
@@ -367,12 +378,14 @@ export async function consultarDisponibilidad(
         `No se pudo verificar disponibilidad de ${apartment.codigo} (${args.checkin} a ${args.checkout}): ${availability.reason ?? "calendario inaccesible"}.`,
       ),
     );
+    const customerReason = availability.reason?.startsWith("No hay calendarios externos")
+      ? "este departamento no tiene un calendario externo conectado"
+      : `el calendario de ${apartment.nombre} no se ha actualizado correctamente`;
     return {
       ok: false,
       handoff: true,
       text: `No fue posible verificar la disponibilidad (${availability.reason ?? "calendarios no disponibles"}). No afirmes que está disponible: informa que no se pudo confirmar y que un asesor te atenderá.`,
-      customerText:
-        "Por el momento no fue posible verificar el calendario en tiempo real para confirmar esas fechas. Ya derivé tu consulta a un asesor para que la valide y te escriba por este chat.",
+      customerText: `⚠️ No pude confirmar esas fechas porque ${customerReason}. No voy a marcar la reserva como disponible. Ya derivé la consulta a un asesor para que la valide y te escriba por este chat.`,
       data: availability,
     };
   }

@@ -53,7 +53,7 @@ export type ReservationStatus =
   | "rechazada";
 
 export type ConversationContext = {
-  lastCatalog?: Array<{ n: number; slug: string; nombre: string; distrito: string }>;
+  lastCatalog?: Array<{ n: number; slug: string; nombre: string; distrito: string; codigo?: string; destacados?: string[] }>;
   selectedSlug?: string;
   lastQuote?: {
     slug: string;
