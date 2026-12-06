@@ -124,23 +124,28 @@ async function processInbound(
   };
 
   if (inbound.tipo === "image" || inbound.tipo === "document") {
-    const code = ctx.context.lastReservationCode;
+    const captionCode = inbound.text.toUpperCase().match(/\bEC-[A-Z0-9]{5,10}\b(?!-)/)?.[0];
+    const code = captionCode ?? ctx.context.lastReservationCode;
+    const ref = `wa:${inbound.mediaRef ?? inbound.waMessageId}`;
     if (!code) {
+      ctx.context.pendingReceiptRef = ref;
+      await ctx.saveContext(ctx.context);
       const text =
         "Recibí tu archivo. Para asociarlo a tu pre-reserva indícame el código (formato EC-XXXXXX), por favor.";
       await reply(text);
       return { replies: [text], media: 0 };
     }
-    const result = await runTool(ctx, "registrar_comprobante", { codigo: code, referencia: `wa:${inbound.mediaRef}` });
+    const result = await runTool(ctx, "registrar_comprobante", { codigo: code, referencia: ref });
     const text = result.ok
       ? `Recibí tu comprobante para la pre-reserva ${code}. Queda pendiente de validación; te confirmo por aquí en cuanto el pago sea aprobado.`
-      : "No pude asociar el comprobante a una pre-reserva. Un asesor revisará tu caso y te contactará por este chat.";
+      : (result.customerText ??
+        "No pude asociar el comprobante a una pre-reserva. Un asesor revisará tu caso y te contactará por este chat.");
     await reply(text);
     return { replies: [text], media: 0 };
   }
 
   if ((inbound.tipo === "audio" || inbound.tipo === "video" || inbound.tipo === "unsupported") && !inbound.text) {
-    const text = "Por ahora solo puedo leer mensajes de texto. ¿Me escribes tu consulta?";
+    const text = "Por ahora solo puedo leer mensajes de texto o recibir comprobantes en imagen/PDF. ¿Me escribes tu consulta?";
     await reply(text);
     return { replies: [text], media: 0 };
   }
@@ -165,21 +170,40 @@ async function processInbound(
     history: history.reverse(),
   });
 
+  let failedMedia = 0;
   for (const item of output.media) {
     if (options.dryRun) continue;
     const sent = await sendImage(customer.telefono, item.url, item.caption);
     if (!sent.ok) {
+      failedMedia += 1;
       log(`[webhook] no se pudo enviar imagen a ${customer.telefono}`);
       deliveries.push(`imagen: ${sent.error ?? "falló"}`);
     }
   }
 
-  for (const text of output.replies) {
+  const finalReplies = [...output.replies];
+  if (!options.dryRun && output.media.length > 0 && failedMedia > 0) {
+    if (failedMedia === output.media.length) {
+      finalReplies.splice(
+        0,
+        finalReplies.length,
+        "Hubo un inconveniente al enviar las fotografías en este momento, así que no pude entregártelas. Puedo darte todos los detalles por aquí o comunicarte con un asesor.",
+      );
+    } else {
+      const lastIndex = finalReplies.length - 1;
+      if (lastIndex >= 0) {
+        finalReplies[lastIndex] =
+          `${finalReplies[lastIndex]}\n\nNota: hubo un inconveniente al enviar algunas fotografías, pero te compartí las que sí se pudieron procesar.`;
+      }
+    }
+  }
+
+  for (const text of finalReplies) {
     await reply(text);
   }
 
-  log(`[webhook] ${customer.telefono} (${output.mode}) → ${output.replies.join(" | ").slice(0, 160)}`);
-  return { replies: output.replies, media: output.media.length };
+  log(`[webhook] ${customer.telefono} (${output.mode}) → ${finalReplies.join(" | ").slice(0, 160)}`);
+  return { replies: finalReplies, media: output.media.length };
 }
 
 export function registerWebhook(app: FastifyInstance): void {

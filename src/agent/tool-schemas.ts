@@ -119,11 +119,10 @@ export const toolSchemas: ToolSchema[] = [
     function: {
       name: "consultar_reserva",
       description:
-        "Consulta el estado real de una pre-reserva o reserva por su código. Úsala cuando el cliente pregunte por su reserva o pago.",
+        "Consulta el estado real de una pre-reserva o reserva por su código (o la última del contexto si el cliente no lo repite). Úsala cuando el cliente pregunte por su reserva o pago.",
       parameters: {
         type: "object",
-        properties: { codigo: str("Código de la reserva, por ejemplo EC-AB12CD.") },
-        required: ["codigo"],
+        properties: { codigo: str("Código de la reserva, por ejemplo EC-AB12CD. Opcional si ya está en el contexto.") },
         additionalProperties: false,
       },
     },
@@ -137,10 +136,10 @@ export const toolSchemas: ToolSchema[] = [
       parameters: {
         type: "object",
         properties: {
-          codigo: str("Código de la pre-reserva."),
+          codigo: str("Código de la pre-reserva. Opcional si ya está en el contexto."),
           confirmado: { type: "boolean", description: "true solo si el cliente confirmó expresamente la cancelación." },
         },
-        required: ["codigo", "confirmado"],
+        required: ["confirmado"],
         additionalProperties: false,
       },
     },

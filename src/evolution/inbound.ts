@@ -18,7 +18,24 @@ type AnyRecord = Record<string, unknown>;
 const asRecord = (value: unknown): AnyRecord | null =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as AnyRecord) : null;
 
-function textFromMessage(message: AnyRecord | null): { text: string; tipo: Inbound["tipo"] } {
+function unwrapMessage(message: AnyRecord | null): AnyRecord | null {
+  let current = message;
+  for (let depth = 0; depth < 4 && current; depth += 1) {
+    const inner =
+      asRecord(asRecord(current.ephemeralMessage)?.message) ??
+      asRecord(asRecord(current.viewOnceMessage)?.message) ??
+      asRecord(asRecord(current.viewOnceMessageV2)?.message) ??
+      asRecord(asRecord(current.viewOnceMessageV2Extension)?.message) ??
+      asRecord(asRecord(current.documentWithCaptionMessage)?.message) ??
+      asRecord(asRecord(asRecord(asRecord(current.editedMessage)?.message)?.protocolMessage)?.editedMessage);
+    if (!inner) break;
+    current = inner;
+  }
+  return current;
+}
+
+function textFromMessage(rawMessage: AnyRecord | null): { text: string; tipo: Inbound["tipo"] } {
+  const message = unwrapMessage(rawMessage);
   if (!message) return { text: "", tipo: "unsupported" };
 
   if (typeof message.conversation === "string") {
@@ -67,6 +84,8 @@ export function parseEvolutionPayload(body: unknown): Inbound | null {
 
   const jid = String(key.remoteJid ?? "");
   if (!jid) return null;
+  const altJid = typeof key.remoteJidAlt === "string" ? key.remoteJidAlt : "";
+  const phoneSource = jid.endsWith("@lid") && altJid ? altJid : jid;
 
   const fromMe = Boolean(key.fromMe);
   const isGroup = isGroupJid(jid);
@@ -77,7 +96,7 @@ export function parseEvolutionPayload(body: unknown): Inbound | null {
   return {
     event,
     jid,
-    phone: normalizePhone(jid),
+    phone: normalizePhone(phoneSource),
     name: typeof data.pushName === "string" ? data.pushName : null,
     waMessageId: waMessageId || `${Date.now()}-${Math.random().toString(36).slice(2)}`,
     text: text.trim(),
@@ -89,6 +108,9 @@ export function parseEvolutionPayload(body: unknown): Inbound | null {
 }
 
 export function shouldProcess(inbound: Inbound): { ok: boolean; reason?: string } {
+  if (inbound.event && !/messages[._]upsert/i.test(inbound.event)) {
+    return { ok: false, reason: `evento ${inbound.event}` };
+  }
   if (inbound.isGroup) return { ok: false, reason: "mensaje de grupo" };
   if (inbound.fromMe) return { ok: false, reason: "mensaje propio" };
   if (!inbound.phone) return { ok: false, reason: "jid sin teléfono" };

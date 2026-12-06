@@ -83,6 +83,10 @@ export type ConversationContext = {
   pendingCancelCode?: string;
   /** Turno en el que se preguntó la confirmación de cancelación. */
   pendingCancelTurno?: number;
+  /** Referencia de un comprobante enviado antes de indicar el código de pre-reserva. */
+  pendingReceiptRef?: string;
+  /** True justo después de crear una pre-reserva ofreciendo los métodos de pago. */
+  pendingPaymentOffer?: boolean;
 };
 
 export type ToolMedia = { url: string; caption?: string };

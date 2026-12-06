@@ -1,16 +1,10 @@
 import { query } from "../db.js";
-import { humanDate, humanTime, money, todayIso } from "../util.js";
+import { findApartment } from "../domain/availability.js";
+import { humanDate, humanTime, isStrictAffirmative, money, normalizeText, todayIso } from "../util.js";
 import { runTool, type ToolContext } from "../tools/index.js";
-import type { ToolMedia } from "../types.js";
+import type { Apartment, ToolMedia } from "../types.js";
 
 export type DemoResult = { replies: string[]; media: ToolMedia[]; handoff: boolean };
-
-const normalize = (text: string): string =>
-  text
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .trim();
 
 const has = (text: string, pattern: RegExp): boolean => pattern.test(text);
 
@@ -30,9 +24,52 @@ const MONTHS: Record<string, number> = {
   diciembre: 12,
 };
 
+const KNOWN_LIMA_DISTRICTS = [
+  "san isidro",
+  "miraflores",
+  "lince",
+  "barranco",
+  "san borja",
+  "santiago de surco",
+  "surco",
+  "jesus maria",
+  "magdalena del mar",
+  "magdalena",
+  "pueblo libre",
+  "san miguel",
+  "la molina",
+  "chorrillos",
+  "surquillo",
+  "brena",
+  "la victoria",
+  "los olivos",
+  "san luis",
+  "rimac",
+  "cercado de lima",
+  "callao",
+];
+
+const WORD_NUMBERS: Record<string, number> = {
+  un: 1,
+  uno: 1,
+  una: 1,
+  dos: 2,
+  tres: 3,
+  cuatro: 4,
+  cinco: 5,
+  seis: 6,
+  siete: 7,
+  ocho: 8,
+  nueve: 9,
+  diez: 10,
+};
+
+const NON_NAME_WORDS =
+  /\b(departamento|depto|lince|san|isidro|miraflores|barranco|surco|foto|fotos|imagen|catalogo|precio|cotiza\w*|disponib\w*|reserv\w*|cancel\w*|pago|yape|plin|hola|buenas|gracias|quiero|busco|necesito|tienen|hay)\b/;
+
 /** Fechas escritas con nombre de mes: «del 20 al 23 de diciembre de 2026». */
 function monthDates(raw: string): string[] {
-  const text = normalize(raw);
+  const text = normalizeText(raw);
   const names = Object.keys(MONTHS).join("|");
   const pattern = new RegExp(
     `(\\d{1,2})(?:\\s*(?:al|hasta|-|y)\\s*(\\d{1,2}))?\\s*(?:de\\s+|del\\s+)?(${names})(?:\\s*(?:de|del)?\\s*(\\d{4}))?`,
@@ -48,18 +85,41 @@ function monthDates(raw: string): string[] {
   }
   if (found.length === 0) return [];
 
-  const currentYear = Number(todayIso().slice(0, 4));
-  const iso = found.slice(0, 2).map((item) => {
-    const year = item.year ?? currentYear;
-    return `${year}-${String(item.month).padStart(2, "0")}-${String(item.day).padStart(2, "0")}`;
+  const today = todayIso();
+  const currentYear = Number(today.slice(0, 4));
+  const explicitYear = found.find((item) => item.year !== undefined)?.year;
+
+  const years = found.slice(0, 2).map((item, idx) => {
+    if (item.year !== undefined) return item.year;
+    if (explicitYear !== undefined) {
+      if (idx === 0 && found[1]?.year !== undefined && item.month > found[1].month) {
+        return explicitYear - 1;
+      }
+      return explicitYear;
+    }
+    return currentYear;
   });
-  if (iso.length === 2 && iso[1]! < iso[0]! && found[1]!.month < found[0]!.month) {
-    // Rango que cruza de año: «28 de diciembre al 3 de enero». Un rango invertido
-    // dentro del mismo mes («23 al 20 de diciembre») se deja tal cual para que la
-    // validación de fechas lo rechace.
+
+  const iso = found.slice(0, 2).map((item, idx) => {
+    const y = years[idx] ?? currentYear;
+    return `${y}-${String(item.month).padStart(2, "0")}-${String(item.day).padStart(2, "0")}`;
+  });
+
+  // Rango que cruza de año: «28 de diciembre al 3 de enero».
+  if (iso.length === 2 && iso[1]! < iso[0]! && found[1]!.month < found[0]!.month && !found[1]!.year) {
     const [y, m, d] = (iso[1] as string).split("-");
     iso[1] = `${Number(y) + 1}-${m}-${d}`;
   }
+
+  // Si no se especificó año y la fecha de ingreso ya pasó este año (ej. en diciembre piden enero),
+  // se interpreta como el año siguiente.
+  if (explicitYear === undefined && iso[0] && iso[0] < today) {
+    return iso.map((dateStr) => {
+      const [y, m, d] = dateStr.split("-");
+      return `${Number(y) + 1}-${m}-${d}`;
+    });
+  }
+
   return iso;
 }
 
@@ -70,61 +130,186 @@ function parseDates(text: string): string[] {
   const named = monthDates(text);
   if (named.length === 2) return named;
 
+  const today = todayIso();
+  const currentYear = Number(today.slice(0, 4));
+  const rawMatches = [...text.matchAll(/(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?/g)];
+  const parsed = rawMatches
+    .map((match) => {
+      const day = Number(match[1]);
+      const month = Number(match[2]);
+      let y = match[3] ? Number(match[3]) : undefined;
+      if (y !== undefined && y < 100) y += 2000;
+      return { day, month, year: y };
+    })
+    .filter((item) => item.month >= 1 && item.month <= 12 && item.day >= 1 && item.day <= 31);
+
+  const explicitYear = parsed.find((item) => item.year !== undefined)?.year;
   const found: string[] = [];
-  const year = Number(todayIso().slice(0, 4));
-  for (const match of text.matchAll(/(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?/g)) {
-    const day = Number(match[1]);
-    const month = Number(match[2]);
-    let y = match[3] ? Number(match[3]) : year;
-    if (y < 100) y += 2000;
-    if (month < 1 || month > 12 || day < 1 || day > 31) continue;
-    const candidate = `${y}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-    if (candidate < todayIso() && !match[3]) {
-      found.push(`${y + 1}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`);
+  for (const item of parsed.slice(0, 2)) {
+    const y = item.year ?? explicitYear ?? currentYear;
+    const candidate = `${y}-${String(item.month).padStart(2, "0")}-${String(item.day).padStart(2, "0")}`;
+    if (candidate < today && item.year === undefined && explicitYear === undefined) {
+      found.push(`${y + 1}-${String(item.month).padStart(2, "0")}-${String(item.day).padStart(2, "0")}`);
     } else {
       found.push(candidate);
     }
   }
-  return found.slice(0, 2);
+  return found;
 }
 
-const guestsFrom = (text: string): number => {
-  const match = text.match(/(\d+)\s*(huesped|huespedes|persona|personas|adulto|adultos)/i);
-  return match ? Number(match[1]) : 1;
-};
+function guestsFrom(raw: string, fallback = 1): { explicit: number | null; effective: number } {
+  const text = normalizeText(raw);
+
+  // Suma explícita: «2 adultos y 1 niño»
+  const combo = text.match(
+    /(\d+)\s*(?:adultos?|personas?|huespedes?)\s*(?:y|\+|con)\s*(\d+)\s*(?:ninos?|menores?|bebes?|adultos?|personas?|huespedes?)/,
+  );
+  if (combo) {
+    const total = Number(combo[1]) + Number(combo[2]);
+    return { explicit: total, effective: total };
+  }
+
+  const unitMatch = text.match(
+    /(\d+)\s*(?:huesped|huespedes|persona|personas|adulto|adultos|nino|ninos|invitado|invitados)\b/,
+  );
+  if (unitMatch) {
+    const n = Number(unitMatch[1]);
+    return { explicit: n, effective: n };
+  }
+
+  const prefixMatch = text.match(/(?:somos|para)\s+(\d+)\b(?!\s*(?:de|del|al|noches?|dias?|soles?|\/|-))/);
+  if (prefixMatch) {
+    const n = Number(prefixMatch[1]);
+    return { explicit: n, effective: n };
+  }
+
+  const words = Object.keys(WORD_NUMBERS).join("|");
+  const wordMatch = text.match(
+    new RegExp(`\\b(${words})\\s*(?:huesped|huespedes|persona|personas|adulto|adultos)\\b`),
+  );
+  if (wordMatch) {
+    const n = WORD_NUMBERS[wordMatch[1] ?? ""] ?? 1;
+    return { explicit: n, effective: n };
+  }
+
+  const prefixWordMatch = text.match(new RegExp(`\\b(?:somos|para)\\s+(${words})\\b`));
+  if (prefixWordMatch) {
+    const n = WORD_NUMBERS[prefixWordMatch[1] ?? ""] ?? 1;
+    return { explicit: n, effective: n };
+  }
+
+  return { explicit: null, effective: fallback > 0 ? fallback : 1 };
+}
 
 const codeFrom = (text: string): string | null => {
-  const match = text.toUpperCase().match(/EC-[A-Z0-9]+(?:-[A-Z0-9]+)*/);
+  const match = text.toUpperCase().match(/\bEC-[A-Z0-9]+(?:-[A-Z0-9]+)*\b/);
   return match ? match[0] : null;
 };
 
 const nameFrom = (text: string): string | null => {
   const cleaned = text
     .replace(/^(si|sí|claro|confirmo|confirmado|dale|ok|okay|de acuerdo|adelante)[,.\s]+/i, "")
-    .replace(/[^\p{L}\s'.-]/gu, " ")
+    .replace(/^(mi nombre es|me llamo|soy)\s+/i, "")
+    .replace(/[^\p{L}\s'’.-]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return null;
+  if (NON_NAME_WORDS.test(normalizeText(cleaned))) return null;
   const words = cleaned.split(" ").filter((word) => word.length > 1);
-  if (words.length < 2) return null;
-  const candidate = words.slice(0, 5).join(" ");
-  return /^[\p{L}\s'.-]+$/u.test(candidate) ? candidate : null;
+  if (words.length < 2 || words.length > 5) return null;
+  const candidate = words.join(" ");
+  return /^[\p{L}\s'’.-]+$/u.test(candidate) ? candidate : null;
 };
 
-async function districtIn(text: string): Promise<string | null> {
+function listNumberFrom(msg: string, maxCatalogLen: number): string | null {
+  if (/^\d{1,2}$/.test(msg)) return msg;
+  const names = Object.keys(MONTHS).join("|");
+  const withoutDates = msg
+    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ")
+    .replace(/\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b/g, " ")
+    .replace(
+      new RegExp(
+        `(?:\\b(?:del|el|desde|al)\\s+)?\\d{1,2}(?:\\s*(?:al|hasta|-|y)\\s*\\d{1,2})?\\s*(?:de\\s+|del\\s+)?(?:${names})(?:\\s*(?:de|del)?\\s*\\d{4})?`,
+        "g",
+      ),
+      " ",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  const explicit = withoutDates.match(/(?:opcion|numero|nro)\s*#?(\d{1,2})\b/);
+  if (explicit && Number(explicit[1]) >= 1 && Number(explicit[1]) <= Math.max(maxCatalogLen, 12)) {
+    return explicit[1] ?? null;
+  }
+  const article = withoutDates.match(
+    /(?:^|\s)(?:el|la|del)\s*#?(\d{1,2})(?!\s*(?:al|hasta|de|del|persona|personas|huesped|huespedes|noche|noches|dia|dias))\b/,
+  );
+  if (article && maxCatalogLen > 0 && Number(article[1]) >= 1 && Number(article[1]) <= maxCatalogLen) {
+    return article[1] ?? null;
+  }
+  return null;
+}
+
+async function districtIn(msg: string): Promise<string | null> {
   const rows = await query<{ distrito: string }>(
     `SELECT DISTINCT distrito FROM apartments WHERE activo = TRUE`,
   );
-  const found = rows.find((row) => text.includes(normalize(row.distrito)));
-  return found?.distrito ?? null;
+  const active = rows.find((row) => msg.includes(normalizeText(row.distrito)));
+  if (active) return active.distrito;
+
+  const known = KNOWN_LIMA_DISTRICTS.find((d) => new RegExp(`\\b${d}\\b`).test(msg));
+  if (!known) return null;
+  return known
+    .split(" ")
+    .map((w) => (w === "de" || w === "del" ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(" ");
+}
+
+function specificApartmentInfo(apartment: Apartment, msg: string): string | null {
+  if (has(msg, /ubicacion|direccion|donde queda|mapa|como llegar|referencia/)) {
+    return [
+      `${apartment.nombre} (${apartment.codigo}) está en ${apartment.distrito}.`,
+      apartment.referencia ? `Referencia: ${apartment.referencia}` : "",
+      apartment.mapa_url ? `Ubicación en el mapa: ${apartment.mapa_url}` : "",
+      "",
+      "¿Te gustaría ver las fotos o consultar disponibilidad para tus fechas?",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (has(msg, /servicio|amenidad|equipamiento|incluye|tiene|wifi|piscina|cochera|estacionamiento|gimnasio|lavaseca|cocina|balcon/)) {
+    return [
+      `Servicios confirmados de ${apartment.nombre} (${apartment.codigo}):`,
+      apartment.amenidades.length ? apartment.amenidades.join(", ") : "Sin detalle adicional registrado.",
+      "",
+      "¿Quieres cotizar tus fechas o consultar disponibilidad?",
+    ].join("\n");
+  }
+  if (has(msg, /limpieza|estadia minima|minimo|noches|tarifa|precio|cuesta|capacidad|cuantas personas/)) {
+    return [
+      `Condiciones de ${apartment.nombre} (${apartment.codigo}):`,
+      `Precio referencial: ${money(apartment.precio_base, apartment.moneda)} por noche`,
+      Number(apartment.limpieza) > 0 ? `Limpieza: ${money(apartment.limpieza, apartment.moneda)} por estadía` : "",
+      `Estadía mínima: ${apartment.estadia_minima} noche(s)`,
+      `Capacidad máxima: ${Math.min(2, apartment.capacidad)} huéspedes`,
+      "",
+      "Si me indicas tus fechas de ingreso y salida, te calculo la cotización exacta.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  return null;
 }
 
 export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResult> {
-  const msg = normalize(text);
+  const msg = normalizeText(text);
   const dates = parseDates(text);
-  const guests = guestsFrom(text);
+  const fallbackGuests =
+    ctx.context.lastQuote?.slug === ctx.context.selectedSlug && ctx.context.lastQuote?.huespedes
+      ? ctx.context.lastQuote.huespedes
+      : 1;
+  const guests = guestsFrom(text, fallbackGuests);
   const code = codeFrom(text);
-  const affirmative = /\b(si|claro|confirmo|confirmado|dale|ok|okay|de acuerdo|adelante)\b/.test(msg);
+  const affirmative = isStrictAffirmative(text);
   const selected = ctx.context.selectedSlug ?? null;
   const emptyMedia: ToolMedia[] = [];
 
@@ -137,86 +322,154 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     };
   };
 
-  if (has(msg, /asesor|humano|persona real|hablar con alguien|agente/)) {
+  // 1. Comprobante enviado previamente esperando código EC-XXXXXX
+  if (ctx.context.pendingReceiptRef && code) {
+    const isAptCode = Boolean(await findApartment(code));
+    if (!isAptCode) {
+      const result = await runTool(ctx, "registrar_comprobante", {
+        codigo: code,
+        referencia: ctx.context.pendingReceiptRef,
+      });
+      return {
+        replies: [
+          result.ok
+            ? `Recibí tu comprobante para la pre-reserva ${code}. Queda pendiente de validación; te confirmo por aquí en cuanto el pago sea aprobado.`
+            : (result.customerText ?? result.text),
+        ],
+        media: emptyMedia,
+        handoff: Boolean(result.handoff),
+      };
+    }
+  }
+
+  // 2. Solicitud expresa de atención humana (evitando falsos positivos como «¿eres un agente virtual?»)
+  if (
+    has(
+      msg,
+      /asesor|humano|persona real|hablar con alguien|hablar con una persona|atencion personal|operador|con un agente/,
+    )
+  ) {
     return askAdvisor("solicitud expresa de atención humana");
   }
 
-  if (guests > 2) {
-    await runTool(ctx, "derivar_asesor", { motivo: `solicitud para ${guests} huéspedes (máximo 2)` });
+  // 3. Capacidad máxima 2 huéspedes
+  if (guests.explicit !== null && guests.explicit > 2) {
+    await runTool(ctx, "derivar_asesor", { motivo: `solicitud para ${guests.explicit} huéspedes (máximo 2)` });
     return {
       replies: [
-        `Nuestros departamentos tienen una capacidad máxima de 2 huéspedes, así que no puedo generar una reserva automática para ${guests} personas. Ya derivé tu caso a un asesor para que evalúe alternativas y te escriba por este chat.`,
+        `Nuestros departamentos tienen una capacidad máxima de 2 huéspedes, así que no puedo generar una reserva automática para ${guests.explicit} personas. Ya derivé tu caso a un asesor para que evalúe alternativas y te escriba por este chat.`,
       ],
       media: emptyMedia,
       handoff: true,
     };
   }
 
-  // Confirmación de una cancelación ya consultada: el cliente responde «Sí, confirmo»
-  // sin repetir la palabra «cancelar» ni el código.
+  // 4. Confirmación de cancelación ya consultada en el turno anterior
   if (
-    affirmative &&
     ctx.context.pendingCancelCode &&
     ctx.context.pendingCancelTurno !== undefined &&
     ctx.turno === ctx.context.pendingCancelTurno + 1 &&
     (!code || code === ctx.context.pendingCancelCode)
   ) {
     const pendiente = ctx.context.pendingCancelCode;
-    const result = await runTool(ctx, "cancelar_prereserva", { codigo: pendiente, confirmado: true });
-    ctx.context.pendingCancelCode = undefined;
-    ctx.context.pendingCancelTurno = undefined;
-    await ctx.saveContext(ctx.context);
-    return {
-      replies: [
-                  result.ok
-            ? `Listo, tu pre-reserva ${pendiente} quedó cancelada. Si deseas, puedo ayudarte a buscar nuevas fechas.`
-            : (result.customerText ?? result.text),
-      ],
-      media: emptyMedia,
-      handoff: Boolean(result.handoff),
-    };
-  }
-
-  if (has(msg, /cancel/)) {
-    if (!code) {
-      return { replies: ["Claro, para revisar la cancelación necesito tu código de pre-reserva (formato EC-XXXXXX)."], media: emptyMedia, handoff: false };
-    }
-    if (affirmative && ctx.context.pendingCancelCode === code) {
-      const result = await runTool(ctx, "cancelar_prereserva", { codigo: code, confirmado: true });
-      ctx.context.pendingCancelCode = undefined;
-      ctx.context.pendingCancelTurno = undefined;
+    if (affirmative) {
+      const result = await runTool(ctx, "cancelar_prereserva", { codigo: pendiente, confirmado: true });
+      delete ctx.context.pendingCancelCode;
+      delete ctx.context.pendingCancelTurno;
       await ctx.saveContext(ctx.context);
       return {
         replies: [
           result.ok
-            ? `Listo, tu pre-reserva ${code} quedó cancelada. Si deseas, puedo ayudarte a buscar nuevas fechas.`
+            ? `Listo, tu pre-reserva ${pendiente} quedó cancelada. Si deseas, puedo ayudarte a buscar nuevas fechas.`
+            : (result.customerText ?? result.text),
+        ],
+        media: emptyMedia,
+        handoff: Boolean(result.handoff),
+      };
+    }
+    if (has(msg, /^no\b|no quiero|mejor no|dejalo|no cancel/)) {
+      delete ctx.context.pendingCancelCode;
+      delete ctx.context.pendingCancelTurno;
+      await ctx.saveContext(ctx.context);
+      return {
+        replies: [`De acuerdo, no cancelé tu pre-reserva ${pendiente}. ¿Necesitas algo más con ella?`],
+        media: emptyMedia,
+        handoff: false,
+      };
+    }
+  }
+
+  // 5. Cancelación de pre-reserva
+  if (has(msg, /\bcancel/)) {
+    const targetCode = code ?? ctx.context.lastReservationCode ?? null;
+    if (!targetCode) {
+      return {
+        replies: ["Claro, para revisar la cancelación necesito tu código de pre-reserva (formato EC-XXXXXX)."],
+        media: emptyMedia,
+        handoff: false,
+      };
+    }
+    if (affirmative && ctx.context.pendingCancelCode === targetCode) {
+      const result = await runTool(ctx, "cancelar_prereserva", { codigo: targetCode, confirmado: true });
+      delete ctx.context.pendingCancelCode;
+      delete ctx.context.pendingCancelTurno;
+      await ctx.saveContext(ctx.context);
+      return {
+        replies: [
+          result.ok
+            ? `Listo, tu pre-reserva ${targetCode} quedó cancelada. Si deseas, puedo ayudarte a buscar nuevas fechas.`
             : (result.customerText ?? "No pude completar la cancelación en este momento. Un asesor revisará tu caso."),
         ],
         media: emptyMedia,
         handoff: Boolean(result.handoff),
       };
     }
-    const consulta = await runTool(ctx, "consultar_reserva", { codigo: code });
+    const consulta = await runTool(ctx, "consultar_reserva", { codigo: targetCode });
     if (!consulta.ok) {
-      return { replies: ["No encontré una reserva con ese código. ¿Puedes verificarlo?"], media: emptyMedia, handoff: false };
+      return {
+        replies: [consulta.customerText ?? "No encontré una reserva asociada a tu número con ese código. ¿Puedes verificarlo?"],
+        media: emptyMedia,
+        handoff: false,
+      };
     }
     const estado = (consulta.data as { estado?: string } | undefined)?.estado;
     if (estado !== "pendiente_pago") {
-      if (estado === "revision_pago" || estado === "confirmada") return askAdvisor("cancelación de reserva con pago en revisión o confirmada");
-      return { replies: [`Tu pre-reserva ${code} está en estado ${estado}. No es necesario cancelarla.`], media: emptyMedia, handoff: false };
+      if (estado === "revision_pago" || estado === "confirmada") {
+        return askAdvisor(`cancelación de reserva ${targetCode} en estado ${estado}`);
+      }
+      if (estado === "rechazada") {
+        return {
+          replies: [`Tu solicitud ${targetCode} figura como rechazada. Si necesitas realizar otra gestión, dime y te comunico con un asesor.`],
+          media: emptyMedia,
+          handoff: false,
+        };
+      }
+      return {
+        replies: [`Tu pre-reserva ${targetCode} ya está ${estado === "vencida" ? "vencida" : "cancelada"}. No es necesario cancelarla.`],
+        media: emptyMedia,
+        handoff: false,
+      };
     }
-    ctx.context.pendingCancelCode = code;
+    ctx.context.pendingCancelCode = targetCode;
     ctx.context.pendingCancelTurno = ctx.turno;
     await ctx.saveContext(ctx.context);
     return {
-      replies: [`Tu pre-reserva ${code} está pendiente de pago y sí se puede cancelar. ¿Confirmas la cancelación?`],
+      replies: [`Tu pre-reserva ${targetCode} está pendiente de pago y sí se puede cancelar. ¿Confirmas la cancelación?`],
       media: emptyMedia,
       handoff: false,
     };
   }
 
-  if (code && has(msg, /estado|reserva|pago|comprobante|mi reserva/)) {
-    const result = await runTool(ctx, "consultar_reserva", { codigo: code });
+  // 6. Consulta de reserva o estado de pago (con código explícito o usando el último del contexto)
+  const codeIsApartment = code ? Boolean(await findApartment(code)) : false;
+  if (
+    (code && !codeIsApartment && (has(msg, /estado|reserva|pago|comprobante|codigo|mi/) || msg === normalizeText(code))) ||
+    (!code &&
+      ctx.context.lastReservationCode &&
+      has(msg, /mi reserva|mi pre-?reserva|estado de.*reserva|como va.*(reserva|pago)|validaron|aprobaron|revisaron/))
+  ) {
+    const targetCode = code ?? (ctx.context.lastReservationCode as string);
+    const result = await runTool(ctx, "consultar_reserva", { codigo: targetCode });
     const data = result.data as { statusText?: string } | undefined;
     return {
       replies: [data?.statusText ?? result.customerText ?? result.text],
@@ -225,21 +478,74 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     };
   }
 
-  if (has(msg, /pago|yape|plin|cuenta|bcp|interbank|transferencia|comprobante|voucher/)) {
+  // 7. Métodos de pago (explícito o aceptando la oferta tras crear la pre-reserva)
+  if (
+    (ctx.context.pendingPaymentOffer && affirmative) ||
+    has(msg, /metodo.*pago|como pag|donde pag|yape|plin|cuenta|bcp|bbva|interbank|transferencia|transferi|comprobante|voucher|pagar|\bpago\b/)
+  ) {
     const result = await runTool(ctx, "metodos_pago", {});
-    if (!result.ok) return askAdvisor("métodos de pago no configurados");
-    return { replies: [`${result.text}\n\nCuando lo tengas, envíame el comprobante por aquí indicando tu código de pre-reserva.`], media: emptyMedia, handoff: false };
+    if (!result.ok) {
+      return {
+        replies: ["Por el momento no tengo cuentas de pago habilitadas aquí. Ya derivé tu caso a un asesor para enviarte las instrucciones."],
+        media: emptyMedia,
+        handoff: true,
+      };
+    }
+    return {
+      replies: [`${result.text}\n\nCuando realices el pago, envíame la foto o PDF del comprobante por aquí indicando tu código de pre-reserva.`],
+      media: emptyMedia,
+      handoff: false,
+    };
   }
 
-  if (has(msg, /foto|imagen|ver el depto|ver departamento/)) {
-    const result = await runTool(ctx, "enviar_fotos", {});
+  // 8. Cambio de huéspedes sobre una cotización/disponibilidad previa sin repetir fechas
+  if (
+    guests.explicit !== null &&
+    dates.length === 0 &&
+    selected &&
+    ctx.context.lastQuote?.slug === selected &&
+    ctx.context.lastQuote.checkin &&
+    ctx.context.lastQuote.checkout &&
+    !has(msg, /catalogo|foto|imagen|ubicacion/)
+  ) {
+    const result = await runTool(ctx, "consultar_disponibilidad", {
+      checkin: ctx.context.lastQuote.checkin,
+      checkout: ctx.context.lastQuote.checkout,
+      huespedes: guests.explicit,
+    });
+    if (!result.ok) {
+      return { replies: [result.customerText ?? result.text], media: emptyMedia, handoff: Boolean(result.handoff) };
+    }
+    const data = result.data as { available?: boolean; noches?: number; total?: number } | undefined;
+    if (data?.available === false) {
+      return {
+        replies: ["Esas fechas no están disponibles para el departamento seleccionado. ¿Probamos con otras fechas?"],
+        media: emptyMedia,
+        handoff: false,
+      };
+    }
+    return {
+      replies: [
+        `Actualicé la consulta para ${guests.explicit} huésped(es): sigue disponible (${data?.noches ?? 0} noches, total ${money(
+          data?.total ?? 0,
+        )}).\n\n¿Confirmas la pre-reserva? Responde «Sí, tu nombre y apellidos».`,
+      ],
+      media: emptyMedia,
+      handoff: false,
+    };
+  }
+
+  // 9. Fotografías (acepta referencia en el mismo mensaje; no confunde «ver departamento» con fotos)
+  if (has(msg, /\b(foto|fotos|fotografia|fotografias|imagen|imagenes)\b/)) {
+    const ref = code ?? listNumberFrom(msg, ctx.context.lastCatalog?.length ?? 0) ?? undefined;
+    const result = await runTool(ctx, "enviar_fotos", ref ? { referencia: ref } : {});
     if (!result.ok) {
       return { replies: ["Primero elige un departamento del catálogo y te envío sus fotos. ¿Cuál te interesa?"], media: emptyMedia, handoff: false };
     }
     return {
       replies: [
         result.media?.length
-          ? "Esas son las fotos del departamento. ¿Quieres que te pase la cotización para tus fechas?"
+          ? "Aquí tienes las fotografías del departamento. ¿Quieres que te pase la cotización o verifique disponibilidad para tus fechas?"
           : "Por el momento no tengo fotografías disponibles de ese departamento, pero puedo darte todos sus detalles. ¿Te los comparto?",
       ],
       media: result.media ?? emptyMedia,
@@ -247,23 +553,127 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     };
   }
 
-  if (has(msg, /disponib/) && dates.length === 2) {
-    if (!selected) {
+  // 10. Manejo de confirmación de pre-reserva pendiente (solo si el mensaje no trae nuevas fechas)
+  if (dates.length === 0 && ctx.context.pendingConfirmation) {
+    const pending = ctx.context.pendingConfirmation;
+
+    if (affirmative) {
+      const nombre = nameFrom(text) ?? ctx.context.draftName ?? null;
+      if (!nombre) {
+        ctx.context.awaitingName = true;
+        await ctx.saveContext(ctx.context);
+        return {
+          replies: [
+            "Perfecto. Para generar la pre-reserva necesito tu nombre y apellidos reales. Puedes responder: «Sí, Juan Pérez».",
+          ],
+          media: emptyMedia,
+          handoff: false,
+        };
+      }
+      const result = await runTool(ctx, "crear_prereserva", { confirmation_token: pending.token, nombre });
+      const data = result.data as { codigo?: string; expira_en?: string } | undefined;
+      if (!result.ok || !data?.codigo) {
+        return {
+          replies: [
+            result.customerText ??
+              "No pude generar la pre-reserva en este momento. No se creó ningún registro; ¿quieres que un asesor te ayude?",
+          ],
+          media: emptyMedia,
+          handoff: Boolean(result.handoff),
+        };
+      }
+      delete ctx.context.awaitingName;
+      delete ctx.context.draftName;
+      await ctx.saveContext(ctx.context);
       return {
-        replies: ["Claro, primero elige un departamento del catálogo y verifico esas fechas para ti. ¿Cuál te interesa?"],
+        replies: [
+          `¡Listo! Tu pre-reserva quedó registrada con el código ${data.codigo}.\n\nEs una pre-reserva, aún no es una reserva confirmada. Tienes hasta el ${humanDate(
+            data.expira_en ?? "",
+          )} a las ${humanTime(data.expira_en ?? "")} para realizar el pago.\n\n¿Quieres que te envíe los métodos de pago?`,
+        ],
+        media: emptyMedia,
+        handoff: false,
+      };
+    }
+
+    // Si está esperando nombre y el mensaje no es otro comando/distrito/negación, evalúa nombre
+    const possibleDistrict = await districtIn(msg);
+    const looksLikeOtherIntent =
+      Boolean(possibleDistrict) ||
+      Boolean(code) ||
+      has(msg, /\b(no|cancel|catalogo|precio|cotiz|disponib|reserv|ubicacion|servicio|limpieza)\b/);
+    if (ctx.context.awaitingName && !looksLikeOtherIntent) {
+      const draftName = nameFrom(text);
+      if (draftName) {
+        ctx.context.draftName = draftName;
+        ctx.context.awaitingName = false;
+        await ctx.saveContext(ctx.context);
+        return {
+          replies: [
+            `Gracias, ${draftName}. ¿Confirmas la pre-reserva con esos datos? Responde «Sí, confirmo» y la genero.`,
+          ],
+          media: emptyMedia,
+          handoff: false,
+        };
+      }
+    }
+  }
+
+  // Referencia explícita dentro del mensaje actual (código o número de lista)
+  const inlineRef =
+    (code && codeIsApartment ? code : null) ?? listNumberFrom(msg, ctx.context.lastCatalog?.length ?? 0);
+
+  // 11. Cotización con fechas
+  if (dates.length === 2 && has(msg, /precio|cotiz|cuanto|total|costo|tarifa/) && !has(msg, /disponib|reserv|apartar|separar/)) {
+    const targetRef = inlineRef ?? undefined;
+    if (!targetRef && !selected) {
+      return {
+        replies: ["Para cotizarte necesito saber qué departamento te interesa. ¿Cuál de las opciones te gustó?"],
+        media: emptyMedia,
+        handoff: false,
+      };
+    }
+    const result = await runTool(ctx, "cotizar", {
+      ...(targetRef ? { referencia: targetRef } : {}),
+      checkin: dates[0] as string,
+      checkout: dates[1] as string,
+    });
+    if (!result.ok) return { replies: [result.text], media: emptyMedia, handoff: false };
+    const quote = result.data as
+      | { noches: number; precioNoche: number; subtotalNoches?: number; limpieza: number; total: number }
+      | undefined;
+    if (!quote) return { replies: [result.text], media: emptyMedia, handoff: false };
+    const subtotal = quote.subtotalNoches ?? quote.noches * quote.precioNoche;
+    return {
+      replies: [
+        `Te comparto la cotización:\n\n${quote.noches} noches = ${money(subtotal)}${
+          quote.limpieza > 0 ? `\nLimpieza: ${money(quote.limpieza)}` : ""
+        }\nTotal: ${money(quote.total)}\n\nEs una cotización sujeta a disponibilidad. ¿Quieres que verifique las fechas?`,
+      ],
+      media: emptyMedia,
+      handoff: false,
+    };
+  }
+
+  // 12. Disponibilidad / intención de reservar con fechas válidas
+  if (dates.length === 2) {
+    const targetRef = inlineRef ?? undefined;
+    if (!targetRef && !selected) {
+      return {
+        replies: ["Con gusto verifico esas fechas. Primero dime qué departamento del catálogo te interesa."],
         media: emptyMedia,
         handoff: false,
       };
     }
     const result = await runTool(ctx, "consultar_disponibilidad", {
+      ...(targetRef ? { referencia: targetRef } : {}),
       checkin: dates[0] as string,
       checkout: dates[1] as string,
-      huespedes: guests,
+      huespedes: guests.effective,
     });
-    const data = result.data as { available?: boolean; verified?: boolean; total?: number; noches?: number } | undefined;
+    const data = result.data as { available?: boolean; noches?: number; total?: number } | undefined;
     if (!result.ok) {
-      if (result.handoff) return askAdvisor("disponibilidad no verificable o capacidad excedida");
-      return { replies: [result.text], media: emptyMedia, handoff: false };
+      return { replies: [result.customerText ?? result.text], media: emptyMedia, handoff: Boolean(result.handoff) };
     }
     if (data?.available === false) {
       return {
@@ -277,155 +687,51 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     const total = data?.total ? money(data.total) : "";
     return {
       replies: [
-        `¡Buenas noticias! Las fechas están disponibles (${data?.noches ?? "varias"} noches${total ? `, total ${total}` : ""}).\n\n¿Confirmas la pre-reserva? Responde «Sí, tu nombre y apellidos» y la genero.`,
+        `¡Buenas noticias! Las fechas están disponibles (${data?.noches ?? "varias"} noches${
+          total ? `, total ${total}` : ""
+        }).\n\n¿Confirmas la pre-reserva? Responde «Sí, tu nombre y apellidos» y la genero.`,
       ],
       media: emptyMedia,
       handoff: false,
     };
   }
 
-  if (
-    !affirmative &&
-    ctx.context.awaitingName &&
-    ctx.context.pendingConfirmation &&
-    nameFrom(text)
-  ) {
-    const draftName = nameFrom(text) as string;
-    ctx.context.draftName = draftName;
-    ctx.context.awaitingName = false;
-    await ctx.saveContext(ctx.context);
-    return {
-      replies: [
-        `Gracias, ${draftName}. ¿Confirmas la pre-reserva con esos datos? Responde «Sí, confirmo» y la genero.`,
-      ],
-      media: emptyMedia,
-      handoff: false,
-    };
-  }
-
-  if (affirmative && ctx.context.pendingConfirmation) {
-    const pending = ctx.context.pendingConfirmation;
-    ctx.context.awaitingName = true;
-    await ctx.saveContext(ctx.context);
-    const nombre =
-      nameFrom(text) ??
-      ctx.context.draftName ??
-      (ctx.customerName && ctx.customerName.includes(" ") ? ctx.customerName : null);
-    if (!nombre) {
-      ctx.context.awaitingName = true;
-      await ctx.saveContext(ctx.context);
+  // 13. Consulta de disponibilidad / reserva / cotización SIN fechas completas
+  if (has(msg, /\b(disponib\w*|reserv\w*|apartar|separar|cotiz\w*)\b/) && !has(msg, /departamentos disponibles/)) {
+    if (inlineRef) {
+      await runTool(ctx, "ver_departamento", { referencia: inlineRef });
+    }
+    if (ctx.context.selectedSlug || inlineRef) {
       return {
         replies: [
-          "Perfecto. Para generar la pre-reserva necesito tu nombre y apellidos. Puedes responder: «Sí, Juan Pérez».",
+          "Para verificar disponibilidad y darte el precio exacto, indícame tus fechas de ingreso y salida (por ejemplo: del 10 al 13 de junio) y cuántas personas se hospedarán (máximo 2).",
         ],
         media: emptyMedia,
         handoff: false,
       };
     }
-    const result = await runTool(ctx, "crear_prereserva", { confirmation_token: pending.token, nombre });
-    const data = result.data as { codigo?: string; expira_en?: string } | undefined;
-    if (!result.ok || !data?.codigo) {
-      return {
-        replies: ["No pude generar la pre-reserva en este momento. No se creó ningún registro; ¿quieres que un asesor te ayude?"],
-        media: emptyMedia,
-        handoff: Boolean(result.handoff),
-      };
-    }
-    ctx.context.awaitingName = false;
-    ctx.context.draftName = undefined;
-    await ctx.saveContext(ctx.context);
     return {
       replies: [
-        `¡Listo! Tu pre-reserva quedó registrada con el código ${data.codigo}.\n\nEs una pre-reserva, aún no es una reserva confirmada. Tienes hasta el ${humanDate(data.expira_en ?? "")} a las ${humanTime(data.expira_en ?? "")} para realizar el pago.\n\n¿Quieres que te envíe los métodos de pago?`,
+        "Con gusto te ayudo. Primero dime qué departamento del catálogo te interesa y tus fechas de ingreso y salida.",
       ],
       media: emptyMedia,
       handoff: false,
     };
   }
 
-  if (dates.length === 2 && has(msg, /precio|cotiz|cuanto|cuánto|total|costo/)) {
-    if (!selected) {
-      return {
-        replies: ["Para cotizarte necesito saber qué departamento te interesa. ¿Cuál de las opciones te gustó?"],
-        media: emptyMedia,
-        handoff: false,
-      };
+  // 14. Preguntas específicas sobre el departamento seleccionado
+  if (selected && !inlineRef) {
+    const apt = await findApartment(selected);
+    if (apt) {
+      const specific = specificApartmentInfo(apt, msg);
+      if (specific) {
+        return { replies: [specific], media: emptyMedia, handoff: false };
+      }
     }
-    const result = await runTool(ctx, "cotizar", { checkin: dates[0] as string, checkout: dates[1] as string });
-    if (!result.ok) return { replies: [result.text], media: emptyMedia, handoff: false };
-    const quote = result.data as
-      | { noches: number; precioNoche: number; limpieza: number; total: number }
-      | undefined;
-    if (!quote) return { replies: [result.text], media: emptyMedia, handoff: false };
-    return {
-      replies: [
-        `Te comparto la cotización:\n\n${quote.noches} noches x ${money(quote.precioNoche)} = ${money(
-          quote.noches * quote.precioNoche,
-        )}${quote.limpieza > 0 ? `\nLimpieza: ${money(quote.limpieza)}` : ""}\nTotal: ${money(quote.total)}\n\nEs una cotización sujeta a disponibilidad. ¿Quieres que verifique las fechas?`,
-      ],
-      media: emptyMedia,
-      handoff: false,
-    };
   }
 
-  if (dates.length === 2 && has(msg, /reserv|apartar|separar/)) {
-    if (!selected) {
-      return {
-        replies: ["Con gusto te ayudo con la reserva. Primero dime qué departamento te interesa del catálogo."],
-        media: emptyMedia,
-        handoff: false,
-      };
-    }
-    const result = await runTool(ctx, "consultar_disponibilidad", {
-      checkin: dates[0] as string,
-      checkout: dates[1] as string,
-      huespedes: guests,
-    });
-    if (!result.ok) {
-      if (result.handoff) return askAdvisor("disponibilidad no verificable");
-      return { replies: [result.text], media: emptyMedia, handoff: false };
-    }
-    const data = result.data as { available?: boolean; noches?: number; total?: number } | undefined;
-    if (data?.available === false) {
-      return { replies: ["Esas fechas no están disponibles. ¿Probamos con otras fechas?"], media: emptyMedia, handoff: false };
-    }
-    return {
-      replies: [
-        `Las fechas están disponibles (${data?.noches ?? 0} noches, total ${money(data?.total ?? 0)}).\n\n¿Confirmas la pre-reserva? Responde «Sí, tu nombre y apellidos».`,
-      ],
-      media: emptyMedia,
-      handoff: false,
-    };
-  }
-
-  if (dates.length === 2 && selected && !code) {
-    const result = await runTool(ctx, "consultar_disponibilidad", {
-      checkin: dates[0] as string,
-      checkout: dates[1] as string,
-      huespedes: guests,
-    });
-    const data = result.data as { available?: boolean; noches?: number; total?: number } | undefined;
-    if (!result.ok) {
-      if (result.handoff) return askAdvisor("disponibilidad no verificable");
-      return { replies: [result.text], media: emptyMedia, handoff: false };
-    }
-    if (data?.available === false) {
-      return {
-        replies: ["Esas fechas no están disponibles para el departamento seleccionado. ¿Probamos con otras fechas?"],
-        media: emptyMedia,
-        handoff: false,
-      };
-    }
-    return {
-      replies: [
-        `Las fechas están disponibles (${data?.noches ?? 0} noches, total ${money(data?.total ?? 0)}).\n\n¿Confirmas la pre-reserva? Responde «Sí, tu nombre y apellidos».`,
-      ],
-      media: emptyMedia,
-      handoff: false,
-    };
-  }
-
-  if (code && !has(msg, /cancel|estado|reserva|pago|comprobante/)) {
+  // 15. Selección por código de departamento
+  if (code && codeIsApartment) {
     const result = await runTool(ctx, "ver_departamento", { referencia: code });
     if (result.ok) {
       return {
@@ -436,42 +742,61 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     }
   }
 
-  if (/^\d{1,2}$/.test(msg)) {
-    const result = await runTool(ctx, "ver_departamento", { referencia: msg });
+  // 16. Selección por número del último catálogo
+  const chosenNumber = listNumberFrom(msg, ctx.context.lastCatalog?.length ?? 0);
+  if (chosenNumber && !has(msg, /persona|huesped|noche|dia/)) {
+    if (!ctx.context.lastCatalog?.length) {
+      return {
+        replies: ["Primero te muestro el catálogo para que elijas una opción válida. Escribe «catálogo» o dime qué distrito buscas."],
+        media: emptyMedia,
+        handoff: false,
+      };
+    }
+    const result = await runTool(ctx, "ver_departamento", { referencia: chosenNumber });
     if (result.ok) {
-      return { replies: [`${result.text}\n\n¿Te envío las fotos o consultamos disponibilidad para tus fechas?`], media: emptyMedia, handoff: false };
+      return {
+        replies: [`${result.text}\n\n¿Te envío las fotos o consultamos disponibilidad para tus fechas?`],
+        media: emptyMedia,
+        handoff: false,
+      };
     }
     return {
-      replies: ["Esa opción no aparece en la lista que te envié. ¿Me indicas el número o el código del departamento que te interesa?"],
+      replies: ["Esa opción no aparece en la lista que te envié. ¿Me indicas un número válido del catálogo o el código del departamento?"],
       media: emptyMedia,
       handoff: false,
     };
   }
 
+  // 17. Búsqueda por distrito (incluye distritos sin departamentos registrados)
   const district = await districtIn(msg);
   if (district) {
     const result = await runTool(ctx, "buscar_catalogo", { distrito: district });
     const data = result.data as { catalog?: Array<{ n: number; nombre: string; distrito: string; precio: number }>; total?: number } | undefined;
     if (!data?.catalog?.length) {
       return {
-        replies: [`Por el momento no tenemos departamentos disponibles en ${district}. ¿Te muestro otras opciones en Lima?`],
+        replies: [
+          `Por el momento no encontramos departamentos disponibles para consulta en ${district}. ¿Te gustaría conocer otras alternativas en Lima?`,
+        ],
         media: emptyMedia,
         handoff: false,
       };
     }
     const lines = data.catalog.map((item) => `${item.n}. ${item.nombre} — ${item.distrito} — ${money(item.precio)} por noche`);
     return {
-      replies: [`Estos son los departamentos disponibles en ${district}:\n\n${lines.join("\n")}\n\n¿Te gustaría más detalles de alguno? Responde con el número.`],
+      replies: [
+        `Estos son los departamentos disponibles en ${district}:\n\n${lines.join("\n")}\n\n¿Te gustaría más detalles de alguno? Responde con el número.`,
+      ],
       media: emptyMedia,
       handoff: false,
     };
   }
 
+  // 18. Catálogo general o saludo inicial
   if (has(msg, /catalogo|departamento|opciones|disponibles|hola|buenas|buenos dias|buenas tardes|buenas noches|informacion|info/)) {
     const result = await runTool(ctx, "buscar_catalogo", {});
     const data = result.data as { catalog?: Array<{ n: number; nombre: string; distrito: string; precio: number }> } | undefined;
     if (!data?.catalog?.length) {
-      return { replies: ["No puedo mostrar el catálogo en este momento. ¿Quieres que te comunique con un asesor?"], media: emptyMedia, handoff: false };
+      return { replies: ["No hay departamentos disponibles para mostrar en este momento. ¿Quieres que te comunique con un asesor?"], media: emptyMedia, handoff: false };
     }
     const lines = data.catalog.map((item) => `${item.n}. ${item.nombre} — ${item.distrito} — ${money(item.precio)} por noche`);
     const saludo = has(msg, /hola|buenas|buenos/) ? "¡Hola! Bienvenido a EUROCASAS. " : "";
@@ -484,22 +809,22 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     };
   }
 
-  if (selected) {
-    const result = await runTool(ctx, "ver_departamento", {});
-    if (result.ok) {
-      return {
-        replies: [
-          `Estoy para ayudarte con el departamento que elegiste.\n\n${result.text}\n\nPuedo enviarte fotos, cotizar tus fechas o consultar disponibilidad. ¿Qué prefieres?`,
-        ],
-        media: emptyMedia,
-        handoff: false,
-      };
-    }
+  // 19. Agradecimiento o cierre cordial
+  if (has(msg, /\b(gracias|muchas gracias|excelente|genial|perfecto|ok)\b/)) {
+    return {
+      replies: [
+        selected
+          ? "¡Con gusto! Avísame si deseas ver fotos, cotizar fechas o consultar disponibilidad del departamento."
+          : "¡Con gusto! Si deseas ver el catálogo o consultar fechas, escríbeme por aquí.",
+      ],
+      media: emptyMedia,
+      handoff: false,
+    };
   }
 
   return {
     replies: [
-      "Con gusto te ayudo. Puedo mostrarte el catálogo, darte detalles de un departamento, enviarte fotos, cotizar tus fechas o revisar tu reserva. ¿Qué necesitas?",
+      "Con gusto te ayudo. Puedo mostrarte el catálogo, darte detalles o fotos de un departamento, cotizar tus fechas, verificar disponibilidad o revisar una reserva. ¿Qué necesitas?",
     ],
     media: emptyMedia,
     handoff: false,

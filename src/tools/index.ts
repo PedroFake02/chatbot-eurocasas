@@ -1,7 +1,7 @@
-import { one, query } from "../db.js";
+import { one, query, withApartmentLock } from "../db.js";
 import { config } from "../config.js";
 import { checkAvailability, findApartment, quoteStay } from "../domain/availability.js";
-import { humanDate, humanTime, money, reservationCode } from "../util.js";
+import { humanDate, humanTime, isStrictAffirmative, money, normalizeText, reservationCode } from "../util.js";
 import type {
   Apartment,
   ConversationContext,
@@ -21,16 +21,6 @@ export type ToolContext = {
   context: ConversationContext;
   saveContext: (next: ConversationContext) => Promise<void>;
 };
-
-/** Normaliza tildes y mayúsculas para comparar palabras sin depender del flag Unicode de \b. */
-const normalizeText = (text: string): string =>
-  text
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "");
-
-const AFFIRMATIVE =
-  /\b(si|claro|confirmo|confirmado|dale|ok|okay|de acuerdo|adelante|procede|reservalo|reservala|quiero reservar|reserva)\b/;
 
 const statusLabel: Record<ReservationStatus, string> = {
   pendiente_pago: "pre-reserva pendiente de pago",
@@ -59,7 +49,8 @@ async function apartmentFromArgs(ctx: ToolContext, referencia?: string): Promise
   if (!ref) {
     return ctx.context.selectedSlug ? findApartment(ctx.context.selectedSlug) : null;
   }
-  if (/^\d{1,2}$/.test(ref) && ctx.context.lastCatalog?.length) {
+  if (/^\d{1,2}$/.test(ref)) {
+    if (!ctx.context.lastCatalog?.length) return null;
     const option = ctx.context.lastCatalog.find((item) => item.n === Number(ref));
     return option ? findApartment(option.slug) : null;
   }
@@ -67,12 +58,19 @@ async function apartmentFromArgs(ctx: ToolContext, referencia?: string): Promise
 }
 
 async function saveSelected(ctx: ToolContext, apartment: Apartment): Promise<void> {
+  if (ctx.context.selectedSlug && ctx.context.selectedSlug !== apartment.slug) {
+    delete ctx.context.pendingConfirmation;
+    delete ctx.context.lastQuote;
+  }
+  delete ctx.context.pendingPaymentOffer;
   ctx.context.selectedSlug = apartment.slug;
   await ctx.saveContext(ctx.context);
 }
 
 const NO_SELECTION =
-  "Todavía no hay un departamento seleccionado. Pide al cliente que elija una opción del catálogo o un código (por ejemplo EC-001).";
+  "Todavía no hay un departamento seleccionado. Pide al cliente que elija una opción del catálogo o un código (por ejemplo EC-LIN-606).";
+
+const VALID_GUEST_NAME = /^[\p{L}][\p{L}'’.-]+(?:\s+[\p{L}][\p{L}'’.-]+)+$/u;
 
 /** Prefiere el texto de la columna DATE; si solo hay Date, lo normaliza a AAAA-MM-DD. */
 function dayText(text: string | undefined, value: string | Date): string {
@@ -104,13 +102,13 @@ function detailLines(apartment: Apartment): string {
   return parts.filter(Boolean).join("\n");
 }
 
-async function expireIfNeeded(reservation: Reservation): Promise<Reservation> {
+async function expireIfNeeded<T extends Reservation>(reservation: T): Promise<T> {
   if (reservation.estado === "pendiente_pago" && Date.parse(reservation.expira_en) < Date.now()) {
-    const updated = await one<Reservation>(
+    const updated = await one<T>(
       `UPDATE reservations
           SET estado = 'vencida', motivo_estado = 'plazo de pago vencido', actualizado_en = now()
         WHERE id = $1 AND estado = 'pendiente_pago'
-        RETURNING *`,
+        RETURNING *, checkin::text AS checkin_txt, checkout::text AS checkout_txt`,
       [reservation.id],
     );
     return updated ?? reservation;
@@ -124,15 +122,38 @@ async function createHandoff(
   resumen: string,
   pausarBot = true,
 ): Promise<void> {
-  await query(`INSERT INTO handoffs (conversation_id, motivo, resumen) VALUES ($1, $2, $3)`, [
-    ctx.conversationId,
-    motivo,
-    resumen,
-  ]);
+  const existing = await one<{ id: number }>(
+    `SELECT id FROM handoffs
+      WHERE conversation_id = $1 AND estado = 'abierto' AND motivo = $2
+        AND creado_en > now() - interval '5 minutes'
+      LIMIT 1`,
+    [ctx.conversationId, motivo],
+  );
+  if (!existing) {
+    await query(`INSERT INTO handoffs (conversation_id, motivo, resumen) VALUES ($1, $2, $3)`, [
+      ctx.conversationId,
+      motivo,
+      resumen,
+    ]);
+  }
   if (pausarBot) {
     await query(`UPDATE conversations SET estado = 'humano' WHERE id = $1`, [ctx.conversationId]);
   }
   await audit(`cliente:${ctx.customerPhone}`, "derivar_asesor", "conversation", ctx.conversationId, { motivo });
+}
+
+function handoffSummary(ctx: ToolContext, extra = ""): string {
+  return [
+    extra,
+    `Cliente: ${ctx.customerName ?? "sin nombre"} — ${ctx.customerPhone}`,
+    ctx.context.selectedSlug ? `Departamento: ${ctx.context.selectedSlug}` : "",
+    ctx.context.lastQuote
+      ? `Fechas: ${ctx.context.lastQuote.checkin} a ${ctx.context.lastQuote.checkout} (${ctx.context.lastQuote.huespedes} huéspedes)`
+      : "",
+    ctx.context.lastReservationCode ? `Reserva: ${ctx.context.lastReservationCode}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 /* 1. Catálogo -------------------------------------------------------------- */
@@ -140,29 +161,47 @@ export async function buscarCatalogo(
   ctx: ToolContext,
   args: { distrito?: string; huespedes?: number },
 ): Promise<ToolResult> {
+  if (args.huespedes !== undefined && Number(args.huespedes) > 2) {
+    const guests = Number(args.huespedes);
+    await createHandoff(
+      ctx,
+      "capacidad_excedida",
+      handoffSummary(ctx, `Cliente solicitó catálogo para ${guests} huéspedes (máximo 2).`),
+    );
+    return {
+      ok: false,
+      handoff: true,
+      text: `La capacidad máxima de nuestros departamentos es de 2 huéspedes, así que no podemos gestionar automáticamente una solicitud para ${guests} personas. Informa el límite y comunica que un asesor humano revisará alternativas.`,
+      customerText: `Nuestros departamentos tienen una capacidad máxima de 2 huéspedes, así que no puedo generar una reserva automática para ${guests} personas. Ya derivé tu caso a un asesor para que evalúe alternativas y te escriba por este chat.`,
+    };
+  }
+
   const params: unknown[] = [];
   const conditions = ["activo = TRUE"];
-  if (args.distrito) {
-    params.push(`%${args.distrito.trim()}%`);
-    conditions.push(`distrito ILIKE $${params.length}`);
-  }
-  if (args.huespedes) {
-    params.push(Math.min(Number(args.huespedes), 2));
+  if (args.huespedes && Number(args.huespedes) >= 1) {
+    params.push(Number(args.huespedes));
     conditions.push(`capacidad >= $${params.length}`);
   }
-  const rows = await query<Apartment>(
-    `SELECT * FROM apartments WHERE ${conditions.join(" AND ")} ORDER BY precio_base, nombre LIMIT 12`,
+  const allRows = await query<Apartment>(
+    `SELECT * FROM apartments WHERE ${conditions.join(" AND ")} ORDER BY precio_base, nombre`,
     params,
   );
+  const districtQuery = args.distrito ? normalizeText(args.distrito) : "";
+  const rows = (
+    districtQuery
+      ? allRows.filter((apt) => normalizeText(apt.distrito).includes(districtQuery))
+      : allRows
+  ).slice(0, 12);
 
   if (rows.length === 0) {
     return {
       ok: true,
-      text: `No hay departamentos activos para mostrar${args.distrito ? ` en ${args.distrito}` : ""}. No inventes alternativas: ofrece consultar el catálogo general o derivar a un asesor.`,
+      text: `No hay departamentos activos para mostrar${args.distrito ? ` en ${args.distrito}` : ""}. No inventes alternativas: informa que no encontraste departamentos en ese distrito y ofrece consultar el catálogo general o derivar a un asesor.`,
       data: { total: 0 },
     };
   }
 
+  delete ctx.context.pendingPaymentOffer;
   const catalog = rows.map((apartment, index) => ({
     n: index + 1,
     slug: apartment.slug,
@@ -241,15 +280,21 @@ export async function cotizar(
   const apartment = await apartmentFromArgs(ctx, args.referencia);
   if (!apartment) return { ok: false, text: NO_SELECTION };
 
-  const quote = await quoteStay(apartment, args.checkin, args.checkout);
-  if ("error" in quote) return { ok: false, text: quote.error };
+  delete ctx.context.pendingConfirmation;
+  delete ctx.context.pendingPaymentOffer;
 
-  await saveSelected(ctx, apartment);
+  const quote = await quoteStay(apartment, args.checkin, args.checkout);
+  if ("error" in quote) {
+    await ctx.saveContext(ctx.context);
+    return { ok: false, text: quote.error };
+  }
+
+  ctx.context.selectedSlug = apartment.slug;
   ctx.context.lastQuote = {
     slug: apartment.slug,
     checkin: quote.checkin,
     checkout: quote.checkout,
-    huespedes: 0,
+    huespedes: ctx.context.lastQuote?.slug === apartment.slug ? ctx.context.lastQuote.huespedes : 0,
     noches: quote.noches,
     precioNoche: quote.precioNoche,
     limpieza: quote.limpieza,
@@ -262,7 +307,7 @@ export async function cotizar(
     `Ingreso: ${humanDate(quote.checkin)}`,
     `Salida: ${humanDate(quote.checkout)}`,
     `Noches: ${quote.noches}`,
-    `Tarifa: ${money(quote.precioNoche, apartment.moneda)} por noche`,
+    `Tarifa promedio: ${money(quote.precioNoche, apartment.moneda)} por noche (subtotal ${money(quote.subtotalNoches, apartment.moneda)})`,
     quote.limpieza > 0 ? `Limpieza: ${money(quote.limpieza, apartment.moneda)}` : "",
     `Total: ${money(quote.total, apartment.moneda)}`,
     "",
@@ -279,31 +324,61 @@ export async function consultarDisponibilidad(
   const apartment = await apartmentFromArgs(ctx, args.referencia);
   if (!apartment) return { ok: false, text: NO_SELECTION };
 
+  delete ctx.context.pendingConfirmation;
+  delete ctx.context.pendingPaymentOffer;
+  ctx.context.selectedSlug = apartment.slug;
+
   const guests = Number(args.huespedes);
   if (!Number.isInteger(guests) || guests < 1) {
+    await ctx.saveContext(ctx.context);
     return { ok: false, text: "Indica la cantidad de huéspedes (1 o 2)." };
   }
   if (guests > apartment.capacidad || guests > 2) {
+    await ctx.saveContext(ctx.context);
+    await createHandoff(
+      ctx,
+      "capacidad_excedida",
+      handoffSummary(
+        ctx,
+        `Cliente solicitó ${apartment.codigo} del ${args.checkin} al ${args.checkout} para ${guests} huéspedes (máximo ${Math.min(2, apartment.capacidad)}).`,
+      ),
+    );
     return {
       ok: false,
       handoff: true,
-      text: `La capacidad máxima de ${apartment.nombre} es de ${Math.min(2, apartment.capacidad)} huéspedes. No continúes con la reserva automática: informa el límite y deriva a un asesor para evaluar alternativas.`,
+      text: `La capacidad máxima de ${apartment.nombre} es de ${Math.min(2, apartment.capacidad)} huéspedes. No continúes con la reserva automática: informa el límite y comunica que ya se derivó a un asesor para evaluar alternativas.`,
+      customerText: `Nuestros departamentos tienen una capacidad máxima de ${Math.min(2, apartment.capacidad)} huéspedes, así que no puedo generar una reserva automática para ${guests} personas. Ya derivé tu caso a un asesor para que evalúe alternativas y te escriba por este chat.`,
     };
   }
 
   const quote = await quoteStay(apartment, args.checkin, args.checkout);
-  if ("error" in quote) return { ok: false, text: quote.error };
+  if ("error" in quote) {
+    await ctx.saveContext(ctx.context);
+    return { ok: false, text: quote.error };
+  }
 
   const availability = await checkAvailability(apartment, args.checkin, args.checkout, guests);
   if (!availability.verified) {
+    await ctx.saveContext(ctx.context);
+    await createHandoff(
+      ctx,
+      "disponibilidad_no_verificable",
+      handoffSummary(
+        ctx,
+        `No se pudo verificar disponibilidad de ${apartment.codigo} (${args.checkin} a ${args.checkout}): ${availability.reason ?? "calendario inaccesible"}.`,
+      ),
+    );
     return {
       ok: false,
       handoff: true,
-      text: `No fue posible verificar la disponibilidad (${availability.reason ?? "calendarios no disponibles"}). No afirmes que está disponible: informa que no se pudo confirmar y ofrece derivar a un asesor.`,
+      text: `No fue posible verificar la disponibilidad (${availability.reason ?? "calendarios no disponibles"}). No afirmes que está disponible: informa que no se pudo confirmar y que un asesor te atenderá.`,
+      customerText:
+        "Por el momento no fue posible verificar el calendario en tiempo real para confirmar esas fechas. Ya derivé tu consulta a un asesor para que la valide y te escriba por este chat.",
       data: availability,
     };
   }
   if (!availability.available) {
+    await ctx.saveContext(ctx.context);
     return {
       ok: true,
       text: `No disponible: ${availability.reason ?? "fechas ocupadas"}. Ofrece otras fechas o departamentos; no generes pre-reserva.`,
@@ -333,7 +408,6 @@ export async function consultarDisponibilidad(
     limpieza: quote.limpieza,
     total: quote.total,
   };
-  await saveSelected(ctx, apartment);
   await ctx.saveContext(ctx.context);
 
   const lines = [
@@ -342,10 +416,12 @@ export async function consultarDisponibilidad(
     `Ingreso: ${humanDate(quote.checkin)}`,
     `Salida: ${humanDate(quote.checkout)}`,
     `Noches: ${quote.noches} — Huéspedes: ${guests}`,
+    quote.limpieza > 0 ? `Limpieza: ${money(quote.limpieza, apartment.moneda)}` : "",
     `Total: ${money(quote.total, apartment.moneda)}`,
+    `Plazo de pago tras generar la pre-reserva: ${config.paymentHoldHours} horas.`,
     "",
-    `Antes de generar la pre-reserva presenta este resumen y pide confirmación expresa. Si el cliente confirma, llama crear_prereserva con confirmation_token="${token}" y su nombre completo. Una pregunta o un mensaje ambiguo no son confirmación.`,
-  ];
+    `Antes de generar la pre-reserva presenta este resumen y pide confirmación expresa (junto con nombre y apellidos si aún no los dio). Si el cliente confirma inequívocamente, llama crear_prereserva con confirmation_token="${token}" y su nombre completo. Una pregunta o un mensaje ambiguo no son confirmación.`,
+  ].filter(Boolean);
   return { ok: true, text: lines.join("\n"), data: { ...quote, token, sources: availability.sources } };
 }
 
@@ -374,102 +450,130 @@ export async function crearPrereserva(
     };
   }
   if ((Date.now() - Date.parse(pending.creadoEn)) / 60_000 > config.confirmationTtlMinutes) {
+    delete ctx.context.pendingConfirmation;
+    await ctx.saveContext(ctx.context);
     return { ok: false, text: "La verificación de disponibilidad caducó. Vuelve a consultarla antes de generar la pre-reserva." };
   }
-  if (!AFFIRMATIVE.test(normalizeText(ctx.lastUserText))) {
+  if (!isStrictAffirmative(ctx.lastUserText)) {
     return {
       ok: false,
       text: "El último mensaje del cliente no es una confirmación inequívoca. No generes la pre-reserva: pide confirmación expresa.",
     };
   }
 
-  const nombre = (args.nombre ?? "").trim();
-  if (nombre.length < 5 || !nombre.includes(" ")) {
-    return { ok: false, text: "Falta el nombre y apellidos del cliente. Pídelos antes de generar la pre-reserva." };
+  const nombre = (args.nombre ?? "").replace(/\s+/g, " ").trim();
+  if (nombre.length < 5 || !VALID_GUEST_NAME.test(nombre)) {
+    return { ok: false, text: "Falta el nombre y apellidos reales del cliente. Pídelos antes de generar la pre-reserva." };
   }
 
   const apartment = await findApartment(pending.slug);
   if (!apartment || !apartment.activo) {
+    delete ctx.context.pendingConfirmation;
+    await ctx.saveContext(ctx.context);
     return { ok: false, text: "El departamento ya no está activo para gestión automática. Ofrece derivar a un asesor." };
   }
 
-  const availability = await checkAvailability(apartment, pending.checkin, pending.checkout, pending.huespedes);
-  if (!availability.verified || !availability.available) {
-    return {
-      ok: false,
-      handoff: true,
-      text: "La disponibilidad cambió o no pudo verificarse. No generes la pre-reserva: informa el inconveniente y ofrece derivar a un asesor.",
-    };
-  }
-
-  const expires = new Date(Date.now() + config.paymentHoldHours * 3_600_000);
   const quote = await quoteStay(apartment, pending.checkin, pending.checkout);
   if ("error" in quote) return { ok: false, text: quote.error };
 
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const codigo = reservationCode();
-    try {
-      const reservation = await one<Reservation & { checkin_txt: string; checkout_txt: string }>(
-        `INSERT INTO reservations
-           (codigo, apartment_id, customer_id, conversation_id, huesped_nombre, checkin, checkout,
-            huespedes, noches, precio_noche, limpieza, total, moneda, estado, expira_en)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pendiente_pago',$14)
-         RETURNING *, checkin::text AS checkin_txt, checkout::text AS checkout_txt`,
-        [
-          codigo,
-          apartment.id,
-          ctx.customerId,
-          ctx.conversationId,
-          nombre,
-          quote.checkin,
-          quote.checkout,
-          pending.huespedes,
-          quote.noches,
-          quote.precioNoche,
-          quote.limpieza,
-          quote.total,
-          apartment.moneda,
-          expires.toISOString(),
-        ],
-      );
-      if (!reservation) throw new Error("sin fila devuelta");
+  const outcome = await withApartmentLock(apartment.id, async (txQuery) => {
+    const availability = await checkAvailability(apartment, pending.checkin, pending.checkout, pending.huespedes, txQuery);
+    if (!availability.verified || !availability.available) {
+      return { kind: "unavailable" as const, availability };
+    }
 
-      delete ctx.context.pendingConfirmation;
-      ctx.context.lastReservationCode = reservation.codigo;
-      await ctx.saveContext(ctx.context);
-      await audit(`cliente:${ctx.customerPhone}`, "crear_prereserva", "reservation", reservation.id, {
-        codigo: reservation.codigo,
-        total: reservation.total,
-      });
-
-      return {
-        ok: true,
-        text: [
-          `Pre-reserva registrada: ${reservation.codigo} (estado: pendiente de pago)`,
-          `Departamento: ${apartment.nombre} (${apartment.codigo})`,
-          `Ingreso: ${humanDate(dayText(reservation.checkin_txt, reservation.checkin))}`,
-          `Salida: ${humanDate(dayText(reservation.checkout_txt, reservation.checkout))}`,
-          `Huéspedes: ${reservation.huespedes}`,
-          `Total: ${money(reservation.total, reservation.moneda)}`,
-          `Pagar antes de: ${humanDate(reservation.expira_en)} ${humanTime(reservation.expira_en)} (${config.paymentHoldHours} h)`,
-          "",
-          "Informa que es una PRE-RESERVA, no una reserva confirmada, y que el plazo es limitado. Indica que puede pedir los métodos de pago.",
-        ].join("\n"),
-        data: { codigo: reservation.codigo, total: reservation.total, expira_en: reservation.expira_en },
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (!/duplicate|unique|23505/i.test(message)) {
-        return { ok: false, text: "No se pudo registrar la pre-reserva. No inventes un código: ofrece reintentar o derivar a un asesor." };
+    const expires = new Date(Date.now() + config.paymentHoldHours * 3_600_000);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const codigo = reservationCode();
+      try {
+        const rows = await txQuery<Reservation & { checkin_txt: string; checkout_txt: string }>(
+          `INSERT INTO reservations
+             (codigo, apartment_id, customer_id, conversation_id, huesped_nombre, checkin, checkout,
+              huespedes, noches, precio_noche, limpieza, total, moneda, estado, expira_en)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pendiente_pago',$14)
+           RETURNING *, checkin::text AS checkin_txt, checkout::text AS checkout_txt`,
+          [
+            codigo,
+            apartment.id,
+            ctx.customerId,
+            ctx.conversationId,
+            nombre,
+            quote.checkin,
+            quote.checkout,
+            pending.huespedes,
+            quote.noches,
+            quote.precioNoche,
+            quote.limpieza,
+            quote.total,
+            apartment.moneda,
+            expires.toISOString(),
+          ],
+        );
+        if (!rows[0]) throw new Error("sin fila devuelta");
+        return { kind: "created" as const, reservation: rows[0] };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/duplicate|unique|23505/i.test(message)) {
+          return { kind: "error" as const };
+        }
       }
     }
+    return { kind: "error" as const };
+  });
+
+  if (outcome.kind === "unavailable") {
+    delete ctx.context.pendingConfirmation;
+    await ctx.saveContext(ctx.context);
+    await createHandoff(
+      ctx,
+      "disponibilidad_cambio_al_reservar",
+      handoffSummary(ctx, `Disponibilidad cambió antes de crear pre-reserva para ${apartment.codigo}.`),
+    );
+    return {
+      ok: false,
+      handoff: true,
+      text: "La disponibilidad cambió o no pudo verificarse al intentar registrar la pre-reserva. No se creó ningún registro: informa el inconveniente y comunica que un asesor te ayudará.",
+      customerText:
+        "La disponibilidad de esas fechas acaba de cambiar y no pude completar la pre-reserva. No se generó ningún cobro ni registro; ya derivé tu caso a un asesor para ayudarte.",
+    };
   }
-  return { ok: false, text: "No se pudo registrar la pre-reserva. No inventes un código: ofrece derivar a un asesor." };
+  if (outcome.kind === "error") {
+    return {
+      ok: false,
+      text: "No se pudo registrar la pre-reserva. No inventes un código: ofrece reintentar o derivar a un asesor.",
+    };
+  }
+
+  const { reservation } = outcome;
+  delete ctx.context.pendingConfirmation;
+  ctx.context.lastReservationCode = reservation.codigo;
+  ctx.context.pendingPaymentOffer = true;
+  await ctx.saveContext(ctx.context);
+  await audit(`cliente:${ctx.customerPhone}`, "crear_prereserva", "reservation", reservation.id, {
+    codigo: reservation.codigo,
+    total: reservation.total,
+  });
+
+  return {
+    ok: true,
+    text: [
+      `Pre-reserva registrada: ${reservation.codigo} (estado: pendiente de pago)`,
+      `Departamento: ${apartment.nombre} (${apartment.codigo})`,
+      `Ingreso: ${humanDate(dayText(reservation.checkin_txt, reservation.checkin))}`,
+      `Salida: ${humanDate(dayText(reservation.checkout_txt, reservation.checkout))}`,
+      `Huéspedes: ${reservation.huespedes}`,
+      `Total: ${money(reservation.total, reservation.moneda)}`,
+      `Pagar antes de: ${humanDate(reservation.expira_en)} ${humanTime(reservation.expira_en)} (${config.paymentHoldHours} h)`,
+      "",
+      "Informa que es una PRE-RESERVA (aún no es una reserva confirmada), que tiene plazo limitado para pagar y pregunta si desea conocer los métodos de pago.",
+    ].join("\n"),
+    data: { codigo: reservation.codigo, total: reservation.total, expira_en: reservation.expira_en },
+  };
 }
 
 /* 7. Consulta de reserva --------------------------------------------------- */
-export async function consultarReserva(ctx: ToolContext, args: { codigo: string }): Promise<ToolResult> {
-  const codigo = (args.codigo ?? "").trim().toUpperCase();
+export async function consultarReserva(ctx: ToolContext, args: { codigo?: string }): Promise<ToolResult> {
+  const codigo = (args.codigo ?? ctx.context.lastReservationCode ?? "").trim().toUpperCase();
   if (!codigo)
     return {
       ok: false,
@@ -479,18 +583,19 @@ export async function consultarReserva(ctx: ToolContext, args: { codigo: string 
 
   let reservation = await one<Reservation & { checkin_txt?: string; checkout_txt?: string }>(
     `SELECT r.*, r.checkin::text AS checkin_txt, r.checkout::text AS checkout_txt
-       FROM reservations r WHERE upper(r.codigo) = $1`,
-    [codigo],
+       FROM reservations r WHERE upper(r.codigo) = $1 AND r.customer_id = $2`,
+    [codigo, ctx.customerId],
   );
   if (!reservation) {
     return {
       ok: false,
-      text: "No se encontró una reserva con ese código. No inventes estados: pide verificar el código y ofrece atención de un asesor si el problema continúa.",
+      text: "No se encontró una reserva asociada a tu número con ese código. No inventes estados: pide verificar el código y ofrece atención de un asesor si el problema continúa.",
       customerText:
-        "No encontré una reserva con ese código. ¿Puedes verificarlo? Si el problema continúa, te paso con un asesor.",
+        "No encontré una reserva asociada a tu número con ese código. ¿Puedes verificarlo? Si el problema continúa, te paso con un asesor.",
     };
   }
   reservation = await expireIfNeeded(reservation);
+  delete ctx.context.pendingPaymentOffer;
   ctx.context.lastReservationCode = reservation.codigo;
   await ctx.saveContext(ctx.context);
 
@@ -522,7 +627,7 @@ export async function consultarReserva(ctx: ToolContext, args: { codigo: string 
   } else if (reservation.estado === "cancelada") {
     hint = "La pre-reserva fue cancelada.";
   } else {
-    hint = `Motivo: ${reservation.motivo_estado ?? "no registrado"}.`;
+    hint = `Motivo: ${reservation.motivo_estado ?? "no registrado"}. Si necesitas otra gestión, puedo derivarte con un asesor.`;
   }
   const statusText = [...base, hint].join("\n");
 
@@ -537,12 +642,26 @@ export async function consultarReserva(ctx: ToolContext, args: { codigo: string 
 /* 8. Cancelación ----------------------------------------------------------- */
 export async function cancelarPrereserva(
   ctx: ToolContext,
-  args: { codigo: string; confirmado?: boolean },
+  args: { codigo?: string; confirmado?: boolean },
 ): Promise<ToolResult> {
-  const codigo = (args.codigo ?? "").trim().toUpperCase();
-  let reservation = await one<Reservation>(`SELECT * FROM reservations WHERE upper(codigo) = $1`, [codigo]);
+  const codigo = (args.codigo ?? ctx.context.lastReservationCode ?? "").trim().toUpperCase();
+  if (!codigo) {
+    return {
+      ok: false,
+      text: "Pide el código de la pre-reserva (formato EC-XXXXXX) antes de cancelar.",
+      customerText: "Para revisar la cancelación necesito tu código de pre-reserva (formato EC-XXXXXX).",
+    };
+  }
+  let reservation = await one<Reservation>(
+    `SELECT * FROM reservations WHERE upper(codigo) = $1 AND customer_id = $2`,
+    [codigo, ctx.customerId],
+  );
   if (!reservation) {
-    return { ok: false, text: "No se encontró el código. Pide verificarlo antes de cualquier cambio." };
+    return {
+      ok: false,
+      text: "No se encontró el código asociado a este cliente. Pide verificarlo antes de cualquier cambio.",
+      customerText: "No encontré una reserva asociada a tu número con ese código. ¿Puedes verificarlo?",
+    };
   }
   reservation = await expireIfNeeded(reservation);
 
@@ -550,7 +669,7 @@ export async function cancelarPrereserva(
     await createHandoff(
       ctx,
       "cancelacion_requiere_asesor",
-      `Cliente solicita cancelar ${reservation.codigo} en estado ${reservation.estado}.`,
+      handoffSummary(ctx, `Cliente solicita cancelar ${reservation.codigo} en estado ${reservation.estado}.`),
     );
     return {
       ok: false,
@@ -560,10 +679,14 @@ export async function cancelarPrereserva(
     };
   }
   if (reservation.estado !== "pendiente_pago") {
+    const label = statusLabel[reservation.estado] ?? reservation.estado;
     return {
       ok: true,
       text: `La pre-reserva ${reservation.codigo} ya está en estado ${reservation.estado}. Informa el estado real; no la reactives.`,
-      customerText: `Tu pre-reserva ${reservation.codigo} ya está en estado ${statusLabel[reservation.estado] ?? reservation.estado}. No es necesario cancelarla.`,
+      customerText:
+        reservation.estado === "rechazada"
+          ? `Tu solicitud ${reservation.codigo} figura como ${label}${reservation.motivo_estado ? ` (${reservation.motivo_estado})` : ""}. Si necesitas hacer una nueva consulta o hablar con un asesor, dime.`
+          : `Tu pre-reserva ${reservation.codigo} ya figura como ${label}. No es necesario cancelarla.`,
     };
   }
   if (!args.confirmado) {
@@ -573,10 +696,10 @@ export async function cancelarPrereserva(
       customerText: `Para cancelar la pre-reserva ${reservation.codigo} necesito que me lo confirmes. ¿Confirmas la cancelación?`,
     };
   }
-  if (!AFFIRMATIVE.test(normalizeText(ctx.lastUserText))) {
+  if (!isStrictAffirmative(ctx.lastUserText)) {
     return {
       ok: false,
-      text: "El último mensaje no confirma la cancelación. Pide confirmación expresa.",
+      text: "El último mensaje no confirma la cancelación de forma inequívoca. Pide confirmación expresa.",
       customerText: `¿Confirmas que quieres cancelar la pre-reserva ${codigo}? Responde «Sí, confirmo».`,
     };
   }
@@ -593,6 +716,8 @@ export async function cancelarPrereserva(
       customerText: "No pude completar la cancelación. Un asesor revisará tu caso y te escribirá por este chat.",
     };
   }
+  delete ctx.context.pendingPaymentOffer;
+  await ctx.saveContext(ctx.context);
   await audit(`cliente:${ctx.customerPhone}`, "cancelar_prereserva", "reservation", updated.id, {
     codigo: updated.codigo,
   });
@@ -604,7 +729,7 @@ export async function cancelarPrereserva(
 }
 
 /* 9. Métodos de pago ------------------------------------------------------- */
-export async function metodosPago(): Promise<ToolResult> {
+export async function metodosPago(ctx: ToolContext): Promise<ToolResult> {
   const methods = await query<{
     metodo: string;
     entidad: string | null;
@@ -622,11 +747,21 @@ export async function metodosPago(): Promise<ToolResult> {
       ORDER BY orden, id`,
   );
 
+  if (ctx.context.pendingPaymentOffer) {
+    delete ctx.context.pendingPaymentOffer;
+    await ctx.saveContext(ctx.context);
+  }
+
   if (methods.length === 0) {
+    await createHandoff(
+      ctx,
+      "metodos_pago_no_configurados",
+      handoffSummary(ctx, "Cliente pidió métodos de pago pero no hay cuentas activas configuradas."),
+    );
     return {
       ok: false,
       handoff: true,
-      text: "No hay métodos de pago configurados. No inventes cuentas, titulares ni números: informa que un asesor enviará las instrucciones y deriva el caso.",
+      text: "No hay métodos de pago configurados. No inventes cuentas, titulares ni números: informa que un asesor enviará las instrucciones y ya fue derivado.",
     };
   }
 
@@ -651,34 +786,77 @@ export async function metodosPago(): Promise<ToolResult> {
 /* 10. Comprobante ---------------------------------------------------------- */
 export async function registrarComprobante(
   ctx: ToolContext,
-  args: { codigo: string; referencia?: string },
+  args: { codigo?: string; referencia?: string },
 ): Promise<ToolResult> {
-  const codigo = (args.codigo ?? "").trim().toUpperCase();
-  let reservation = await one<Reservation>(`SELECT * FROM reservations WHERE upper(codigo) = $1`, [codigo]);
+  const codigo = (args.codigo ?? ctx.context.lastReservationCode ?? "").trim().toUpperCase();
+  let reservation = codigo
+    ? await one<Reservation>(
+        `SELECT * FROM reservations WHERE upper(codigo) = $1 AND customer_id = $2`,
+        [codigo, ctx.customerId],
+      )
+    : null;
   if (!reservation) {
+    await createHandoff(
+      ctx,
+      "comprobante_no_asociado",
+      handoffSummary(ctx, `Comprobante recibido (${args.referencia ?? "sin ref"}) sin poder asociarse a reserva "${codigo}".`),
+    );
     return {
       ok: false,
       handoff: true,
-      text: "No se pudo asociar el comprobante a una reserva existente. No modifiques reservas: pide el código y ofrece derivar a un asesor.",
+      text: "No se pudo asociar el comprobante a una reserva existente. No modifiques reservas: indica el problema y deriva a un asesor.",
+      customerText:
+        "No encontré una pre-reserva asociada a tu número con ese código para registrar el comprobante. Ya derivé tu caso a un asesor para que lo revise contigo.",
     };
   }
   reservation = await expireIfNeeded(reservation);
+  const ref = args.referencia ?? ctx.context.pendingReceiptRef ?? "media_recibida";
 
   if (reservation.estado === "revision_pago") {
-    return { ok: true, text: "El comprobante ya fue recibido y está pendiente de validación. No afirmes que el pago fue aprobado." };
+    const dup = await one<{ id: number }>(
+      `SELECT id FROM payments WHERE reservation_id = $1 AND comprobante_ref = $2 LIMIT 1`,
+      [reservation.id, ref],
+    );
+    if (!dup && ref !== "media_recibida") {
+      await query(
+        `INSERT INTO payments (reservation_id, monto, metodo, comprobante_ref, estado)
+         VALUES ($1, $2, $3, $4, 'en_revision')`,
+        [reservation.id, reservation.total, "por_definir", ref],
+      );
+      await audit(`cliente:${ctx.customerPhone}`, "registrar_comprobante_adicional", "reservation", reservation.id, {
+        referencia: ref,
+      });
+    }
+    delete ctx.context.pendingReceiptRef;
+    delete ctx.context.pendingPaymentOffer;
+    await ctx.saveContext(ctx.context);
+    return {
+      ok: true,
+      text: "El comprobante ya fue recibido y continúa pendiente de validación. No afirmes que el pago fue aprobado.",
+      data: { codigo: reservation.codigo, estado: reservation.estado },
+    };
   }
   if (reservation.estado !== "pendiente_pago") {
+    await createHandoff(
+      ctx,
+      "comprobante_estado_no_valido",
+      handoffSummary(
+        ctx,
+        `Comprobante recibido (${ref}) para ${reservation.codigo} en estado ${reservation.estado}.`,
+      ),
+    );
     return {
       ok: false,
       handoff: true,
-      text: `La pre-reserva ${reservation.codigo} está en estado ${reservation.estado}; no se puede registrar un comprobante automáticamente. Deriva a un asesor.`,
+      text: `La pre-reserva ${reservation.codigo} está en estado ${reservation.estado}; no se puede registrar un comprobante automáticamente. Se derivó a un asesor.`,
+      customerText: `Tu pre-reserva ${reservation.codigo} está actualmente como ${statusLabel[reservation.estado] ?? reservation.estado}, por lo que no puedo procesarlo automáticamente. Ya derivé tu comprobante a un asesor para ayudarte.`,
     };
   }
 
   await query(
     `INSERT INTO payments (reservation_id, monto, metodo, comprobante_ref, estado)
      VALUES ($1, $2, $3, $4, 'en_revision')`,
-    [reservation.id, reservation.total, "por_definir", args.referencia ?? "media_recibida"],
+    [reservation.id, reservation.total, "por_definir", ref],
   );
   const updated = await one<Reservation>(
     `UPDATE reservations SET estado = 'revision_pago', actualizado_en = now()
@@ -688,16 +866,24 @@ export async function registrarComprobante(
   await createHandoff(
     ctx,
     "pago_por_revisar",
-    `Comprobante recibido para ${reservation.codigo}. Total: ${reservation.total}. Revisar pago y confirmar o rechazar.`,
+    handoffSummary(
+      ctx,
+      `Comprobante recibido para ${reservation.codigo}. Total: ${reservation.total}. Ref: ${ref}. Revisar pago y confirmar o rechazar.`,
+    ),
     false,
   );
   await audit(`cliente:${ctx.customerPhone}`, "registrar_comprobante", "reservation", reservation.id, {
-    referencia: args.referencia ?? "media_recibida",
+    referencia: ref,
   });
 
   if (!updated) {
     return { ok: false, text: "No se pudo actualizar la pre-reserva. No informes éxito; deriva a un asesor." };
   }
+  delete ctx.context.pendingReceiptRef;
+  delete ctx.context.pendingPaymentOffer;
+  ctx.context.lastReservationCode = updated.codigo;
+  await ctx.saveContext(ctx.context);
+
   return {
     ok: true,
     text: `Comprobante recibido para ${updated.codigo}; queda en revisión. Estado real: comprobante en revisión (revision_pago). No está confirmada todavía.`,
@@ -711,17 +897,7 @@ export async function derivarAsesor(
   args: { motivo: string; resumen?: string },
 ): Promise<ToolResult> {
   const motivo = (args.motivo ?? "solicitud del cliente").slice(0, 200);
-  const resumen = [
-    args.resumen ?? "",
-    `Cliente: ${ctx.customerName ?? "sin nombre"} — ${ctx.customerPhone}`,
-    ctx.context.selectedSlug ? `Departamento: ${ctx.context.selectedSlug}` : "",
-    ctx.context.lastQuote
-      ? `Fechas: ${ctx.context.lastQuote.checkin} a ${ctx.context.lastQuote.checkout} (${ctx.context.lastQuote.huespedes} huéspedes)`
-      : "",
-    ctx.context.lastReservationCode ? `Reserva: ${ctx.context.lastReservationCode}` : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const resumen = handoffSummary(ctx, args.resumen ?? "");
 
   await createHandoff(ctx, motivo, resumen);
   return {
@@ -765,7 +941,7 @@ export async function runTool(ctx: ToolContext, name: ToolName, args: Record<str
     case "cancelar_prereserva":
       return cancelarPrereserva(ctx, a);
     case "metodos_pago":
-      return metodosPago();
+      return metodosPago(ctx);
     case "registrar_comprobante":
       return registrarComprobante(ctx, a);
     case "derivar_asesor":

@@ -19,7 +19,7 @@ export async function runLlm(
   userText: string,
   history: Array<{ direccion: string; contenido: string }>,
 ): Promise<LlmResult> {
-  const system = await buildSystemPrompt();
+  const system = await buildSystemPrompt(ctx.context, ctx.customerName);
   const messages: ChatMessage[] = [{ role: "system", content: system }];
 
   for (const item of history.slice(-20)) {
@@ -31,6 +31,7 @@ export async function runLlm(
   const media: ToolMedia[] = [];
   let handoff = false;
   let finalText = "";
+  let fallbackCustomerText = "";
 
   // Tope global: si el proveedor se cuelga, el modo demo responde igual en el webhook.
   const deadline = Date.now() + 50_000;
@@ -48,7 +49,7 @@ export async function runLlm(
         messages,
         tools: toolSchemas,
         tool_choice: "auto",
-        temperature: 0.3,
+        temperature: 0.2,
       }),
       signal: AbortSignal.timeout(Math.min(45_000, remaining)),
     });
@@ -64,9 +65,11 @@ export async function runLlm(
     const message = payload.choices?.[0]?.message;
     if (!message) throw new Error("El LLM no devolvió mensaje");
 
-    if (message.content) finalText = message.content.trim();
     const calls = message.tool_calls ?? [];
-    if (calls.length === 0) break;
+    if (calls.length === 0) {
+      finalText = (message.content ?? "").trim();
+      break;
+    }
 
     messages.push({ role: "assistant", content: message.content ?? "", tool_calls: calls });
 
@@ -87,6 +90,7 @@ export async function runLlm(
       }
       if (result.media?.length) media.push(...result.media);
       if (result.handoff) handoff = true;
+      if (result.customerText) fallbackCustomerText = result.customerText;
 
       messages.push({
         role: "tool",
@@ -97,7 +101,9 @@ export async function runLlm(
   }
 
   if (!finalText) {
-    finalText = "Disculpa, no pude completar la consulta. ¿Quieres que te comunique con un asesor?";
+    finalText =
+      fallbackCustomerText ||
+      "Disculpa, no pude completar la consulta en este momento. ¿Quieres que te comunique con un asesor?";
   }
 
   return { replies: [finalText], media, handoff };

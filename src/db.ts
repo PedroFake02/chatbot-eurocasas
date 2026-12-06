@@ -55,6 +55,8 @@ async function applySchema(): Promise<void> {
   await pool.query(sql);
 }
 
+export type QueryFn = <T = Row>(sql: string, params?: unknown[]) => Promise<T[]>;
+
 export async function query<T = Row>(sql: string, params: unknown[] = []): Promise<T[]> {
   if (embedded) {
     const result = await embedded.query(sql, params);
@@ -63,6 +65,63 @@ export async function query<T = Row>(sql: string, params: unknown[] = []): Promi
   if (!pool) throw new Error("Base de datos no inicializada");
   const result = await pool.query(sql, params);
   return result.rows as T[];
+}
+
+const apartmentLocks = new Map<number, Promise<void>>();
+
+/**
+ * Ejecuta una operación crítica de reserva serializada por departamento y dentro
+ * de una transacción con bloqueo asesor de Postgres (evita dobles reservas simultáneas).
+ */
+export async function withApartmentLock<T>(
+  apartmentId: number,
+  fn: (txQuery: QueryFn) => Promise<T>,
+): Promise<T> {
+  const previous = apartmentLocks.get(apartmentId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => gate);
+  apartmentLocks.set(apartmentId, chained);
+
+  await previous;
+  try {
+    if (embedded) {
+      await embedded.query("BEGIN", []);
+      try {
+        const res = await fn(query);
+        await embedded.query("COMMIT", []);
+        return res;
+      } catch (error) {
+        await embedded.query("ROLLBACK", []).catch(() => undefined);
+        throw error;
+      }
+    }
+    if (!pool) throw new Error("Base de datos no inicializada");
+    const client = await pool.connect();
+    const txQuery: QueryFn = async <R = Row>(sql: string, params: unknown[] = []) => {
+      const result = await client.query(sql, params);
+      return result.rows as R[];
+    };
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock($1)", [apartmentId]);
+      const res = await fn(txQuery);
+      await client.query("COMMIT");
+      return res;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  } finally {
+    release();
+    if (apartmentLocks.get(apartmentId) === chained) {
+      apartmentLocks.delete(apartmentId);
+    }
+  }
 }
 
 export async function one<T = Row>(sql: string, params: unknown[] = []): Promise<T | null> {

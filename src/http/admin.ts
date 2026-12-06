@@ -722,20 +722,27 @@ export function registerAdmin(app: FastifyInstance): void {
   });
 
   app.post("/admin/simular", async (request, reply) => {
-    const body = request.body as { phone?: string; text?: string; nombre?: string };
+    const body = request.body as { phone?: string; text?: string; nombre?: string; tipo?: string; mediaRef?: string };
     const phone = (body.phone ?? "").replace(/\D/g, "");
     const text = (body.text ?? "").trim();
-    if (!phone || !text) return reply.code(400).send({ ok: false, error: "phone y text son obligatorios" });
+    const tipo =
+      body.tipo === "image" || body.tipo === "document" || body.tipo === "audio" || body.tipo === "video"
+        ? body.tipo
+        : "text";
+    if (!phone || (!text && tipo === "text")) {
+      return reply.code(400).send({ ok: false, error: "phone y text son obligatorios" });
+    }
 
+    const msgId = `sim-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const inbound: Inbound = {
       event: "messages.upsert",
       jid: `${phone}@s.whatsapp.net`,
       phone,
       name: body.nombre?.trim() || null,
-      waMessageId: `sim-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      waMessageId: msgId,
       text,
-      tipo: "text",
-      mediaRef: null,
+      tipo,
+      mediaRef: tipo === "text" ? null : (body.mediaRef?.trim() || msgId),
       fromMe: false,
       isGroup: false,
     };

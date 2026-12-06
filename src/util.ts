@@ -67,8 +67,37 @@ export const nightsBetween = (checkin: string, checkout: string): number => {
   return Math.round((b - a) / 86_400_000);
 };
 
-export const isIsoDate = (value: unknown): value is string =>
-  typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+export const isIsoDate = (value: unknown): value is string => {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parts = value.split("-").map(Number);
+  const year = parts[0];
+  const month = parts[1];
+  const day = parts[2];
+  if (!year || !month || !day) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() + 1 === month && date.getUTCDate() === day;
+};
+
+/** Normaliza tildes, mayúsculas y espacios para comparaciones de texto estables. */
+export const normalizeText = (text: string): string =>
+  text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+
+const NEGATION_OR_DOUBT =
+  /\b(no|nunca|tampoco|jamas|cancel\w*|espera\w*|luego|despues|todavia|aun|duda\w*|pero|cambi\w*|mejor|quizas|tal vez)\b/;
+const AFFIRMATIVE_WORD =
+  /\b(si|claro|confirmo|confirmado|dale|ok|okay|de acuerdo|adelante|procede|reservalo|reservala|quiero reservar|acepto|listo|perfecto)\b/;
+
+/** Devuelve true solo si el mensaje expresa confirmación inequívoca sin negaciones ni preguntas. */
+export const isStrictAffirmative = (text: string): boolean => {
+  const norm = normalizeText(text);
+  if (!norm || norm.includes("?")) return false;
+  if (NEGATION_OR_DOUBT.test(norm)) return false;
+  return AFFIRMATIVE_WORD.test(norm);
+};
 
 /** 51987654321 → 51987654321; ignora sufijos de JID y caracteres de formato. */
 export const normalizePhone = (jid: string): string => jid.split("@")[0]?.replace(/\D/g, "") ?? "";
