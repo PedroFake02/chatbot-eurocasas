@@ -377,6 +377,7 @@ export async function consultarDisponibilidad(
         ctx,
         `No se pudo verificar disponibilidad de ${apartment.codigo} (${args.checkin} a ${args.checkout}): ${availability.reason ?? "calendario inaccesible"}.`,
       ),
+      false,
     );
     const customerReason = availability.reason?.startsWith("No hay calendarios externos")
       ? "este departamento no tiene un calendario externo conectado"
