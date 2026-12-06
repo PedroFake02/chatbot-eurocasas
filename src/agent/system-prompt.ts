@@ -44,6 +44,9 @@ Reglas de uso de herramientas:
 - No muestres precios del catálogo; las fichas solo incluyen precios cuando el cliente los pide expresamente.
 - No incluyas enlaces web, de mapas o de imágenes en tus respuestas.
 - Si una consulta nueva no trae fechas completas válidas, no reutilices fechas ni totales de consultas anteriores.
+- Nunca supongas la cantidad de huéspedes: para consultar disponibilidad exige que el cliente indique 1 o 2 explícitamente. Si da fechas sin huéspedes, consérvalas y pregunta cuántas personas; continúa con esas fechas cuando responda.
+- Si se ofrecen fechas alternativas y el cliente acepta una de ellas, identifica la opción aceptada y vuelve a verificar esas fechas con consultar_disponibilidad antes de pedir confirmación de pre-reserva.
+- En selecciones por catálogo, interpreta ordinales como «el primero» usando únicamente el último catálogo mostrado.
 - Antes de ofrecer reservar → consultar_disponibilidad (obligatorio).
 - Pre-reserva → crear_prereserva SOLO con el token de confirmation_token del contexto/herramienta, confirmación expresa e inequívoca del cliente y nombre y apellidos reales (nunca uses el alias de WhatsApp sin confirmarlo).
 - Estado de reserva → consultar_reserva.
@@ -75,10 +78,19 @@ function formatContextBlock(ctx?: ConversationContext, customerName?: string | n
   }
   if (ctx?.lastCatalog?.length) {
     lines.push(
-      `- Último catálogo mostrado (numeración vigente):\n  ${ctx.lastCatalog
-        .map((item) => `${item.n}. ${item.nombre} (${item.distrito})`)
+      `- Último catálogo mostrado (numeración vigente; acepta ordinales como «el primero»):\n  ${ctx.lastCatalog
+        .map((item) => `${item.n}. ${item.codigo ? `${item.codigo} · ` : ""}${item.nombre} (${item.distrito})`)
         .join("\n  ")}`,
     );
+  }
+  if (ctx?.pendingAvailabilityDates) {
+    lines.push(`- Fechas de disponibilidad guardadas mientras esperamos huéspedes: ${ctx.pendingAvailabilityDates.checkin} a ${ctx.pendingAvailabilityDates.checkout}; departamento=${ctx.pendingAvailabilityDates.slug}. Continúa solo cuando el cliente diga cuántas personas (1 o 2).`);
+  }
+  if (ctx?.awaitingPhotoQuote) {
+    lines.push("- El cliente ya recibió las fotos y aún puede indicar fechas para pedir cotización. Si da un rango completo, cotiza esas fechas; no vuelvas a ofrecerle fotos.");
+  }
+  if (ctx?.pendingAvailabilityAlternative?.options.length) {
+    lines.push(`- El cliente tiene estas fechas alternativas verificadas pendientes de elegir para ${ctx.pendingAvailabilityAlternative.huespedes} huésped(es): ${ctx.pendingAvailabilityAlternative.options.map((option) => `${option.relation}: ${option.checkin} a ${option.checkout}`).join("; ")}. Si acepta una única opción, vuelve a verificarla; si hay varias, pregunta cuál prefiere.`);
   }
   if (ctx?.selectedSlug) {
     lines.push(`- Departamento seleccionado actualmente: ${ctx.selectedSlug}`);

@@ -54,6 +54,12 @@ export type ReservationStatus =
 
 export type ConversationContext = {
   lastCatalog?: Array<{ n: number; slug: string; nombre: string; distrito: string; codigo?: string; destacados?: string[] }>;
+  pendingAvailabilityDates?: { slug: string; checkin: string; checkout: string };
+  pendingAvailabilityAlternative?: {
+    slug: string;
+    huespedes: number;
+    options: Array<{ checkin: string; checkout: string; relation: "antes" | "después" }>;
+  };
   selectedSlug?: string;
   lastQuote?: {
     slug: string;

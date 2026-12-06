@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import formbody from "@fastify/formbody";
-import { config } from "../config.js";
+import { config, useLlm } from "../config.js";
 import { one, query } from "../db.js";
 import { notifyCustomer } from "../notify.js";
 import { handleInbound } from "./webhook.js";
@@ -26,6 +26,14 @@ const EVENT_LABEL: Record<string, string> = {
   error: "error al procesar",
   error_envio: "no se pudo enviar",
 };
+
+const agentStatus = config.agent.mode === "demo"
+  ? "modo demo · reglas (IA apagada)"
+  : config.agent.mode === "llm" && !config.agent.apiKey
+    ? "LLM solicitado · falta OPENAI_API_KEY (puede caer a reglas)"
+    : useLlm()
+      ? "LLM activo"
+      : "modo reglas · sin OPENAI_API_KEY";
 
 const EVENT_CLASS: Record<string, string> = {
   procesado: "confirmada",
@@ -209,7 +217,7 @@ ${flash.wa ? `<div class="notice"><strong>${flash.wa === "ok" ? "Listo:" : "Aten
 <div class="card">
   <p class="muted">Instancia: <strong>${esc(evo.instance)}</strong> · conexión: <strong>${connection.state ? esc(connection.state) : "no disponible"}</strong>${
     connection.ok ? "" : ` (${esc(connection.detail)})`
-  } · agente: <strong>${config.agent.mode}</strong>${config.agent.apiKey.length > 0 ? " (LLM activo)" : " (sin OPENAI_API_KEY: reglas)"}</p>
+  } · agente: <strong>${esc(config.agent.mode)}</strong> · <strong>${esc(agentStatus)}</strong></p>
   <p class="muted">Webhook actual: ${
     hookUrl
       ? `<strong>${esc(hookUrl)}</strong>${hookEnabled === false ? " (desactivado)" : ""}${

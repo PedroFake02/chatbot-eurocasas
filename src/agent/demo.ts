@@ -19,6 +19,30 @@ function customerToolText(result: { ok: boolean; text: string; customerText?: st
 
 const has = (text: string, pattern: RegExp): boolean => pattern.test(text);
 
+function pendingGuestCount(text: string): number | null {
+  const normalized = normalizeText(text).replace(/^solo\s+/, "").trim();
+  const values: Record<string, number> = { "1": 1, uno: 1, una: 1, un: 1, "2": 2, dos: 2 };
+  return values[normalized] ?? null;
+}
+
+export function isCriticalAvailabilityTurn(context: ToolContext["context"], text: string): boolean {
+  const msg = normalizeText(text);
+  const dates = parseDates(text);
+  const guests = guestsFrom(text);
+  const affirmative = isStrictAffirmative(text);
+  const direction = /\b(antes|previa|anterior|despues|posterior|siguiente)\b/.test(msg);
+  const pendingAlternative = context.pendingAvailabilityAlternative;
+  if (pendingAlternative && pendingAlternative.slug === context.selectedSlug && dates.length === 0 && (affirmative || direction)) return true;
+  if (context.awaitingPhotoQuote && dates.length === 2) return true;
+  const pendingDates = context.pendingAvailabilityDates;
+  if (
+    pendingDates && pendingDates.slug === context.selectedSlug &&
+    dates.length === 0 &&
+    (guests.explicit !== null || pendingGuestCount(text) !== null)
+  ) return true;
+  return Boolean(context.selectedSlug && (mentionsDates(text) && dates.length === 0 || dates.length === 2 && guests.explicit === null));
+}
+
 const MONTHS: Record<string, number> = {
   enero: 1,
   febrero: 2,
@@ -173,12 +197,12 @@ function mentionsDates(text: string): boolean {
   return /\b\d{4}-\d{1,2}-\d{1,2}\b|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{1,2}\s*(?:al|hasta|y)\s*\d{1,2}\s*(?:de\s+)?(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|setiembre|septiembre|octubre|noviembre|diciembre)\b/.test(msg);
 }
 
-function guestsFrom(raw: string, fallback = 1): { explicit: number | null; effective: number } {
+function guestsFrom(raw: string): { explicit: number | null; effective: number | null } {
   const text = normalizeText(raw);
 
   // Suma explícita: «2 adultos y 1 niño»
   const combo = text.match(
-    /(\d+)\s*(?:adultos?|personas?|huespedes?)\s*(?:y|\+|con)\s*(\d+)\s*(?:ninos?|menores?|bebes?|adultos?|personas?|huespedes?)/,
+    /(?<![-\d])(\d+)\s*(?:adultos?|personas?|huespedes?)\s*(?:y|\+|con)\s*(?<![-\d])(\d+)\s*(?:ninos?|menores?|bebes?|adultos?|personas?|huespedes?)/,
   );
   if (combo) {
     const total = Number(combo[1]) + Number(combo[2]);
@@ -186,14 +210,14 @@ function guestsFrom(raw: string, fallback = 1): { explicit: number | null; effec
   }
 
   const unitMatch = text.match(
-    /(\d+)\s*(?:huesped|huespedes|persona|personas|adulto|adultos|nino|ninos|invitado|invitados)\b/,
+    /(?<![-\d])(\d+)\s*(?:huesped|huespedes|persona|personas|adulto|adultos|nino|ninos|invitado|invitados)\b/,
   );
   if (unitMatch) {
     const n = Number(unitMatch[1]);
     return { explicit: n, effective: n };
   }
 
-  const prefixMatch = text.match(/(?:somos|para)\s+(\d+)\b(?!\s*(?:de|del|al|noches?|dias?|soles?|\/|-))/);
+  const prefixMatch = text.match(/(?:somos|vamos|iremos|para)\s+(?<![-\d])(\d+)\b(?!\s*(?:de|del|al|noches?|dias?|soles?|\/|-))/);
   if (prefixMatch) {
     const n = Number(prefixMatch[1]);
     return { explicit: n, effective: n };
@@ -208,13 +232,13 @@ function guestsFrom(raw: string, fallback = 1): { explicit: number | null; effec
     return { explicit: n, effective: n };
   }
 
-  const prefixWordMatch = text.match(new RegExp(`\\b(?:somos|para)\\s+(${words})\\b`));
+  const prefixWordMatch = text.match(new RegExp(`\\b(?:somos|vamos|iremos|para)\\s+(${words})\\b(?!\\s*(?:de|del|al|noches?|dias?))`));
   if (prefixWordMatch) {
     const n = WORD_NUMBERS[prefixWordMatch[1] ?? ""] ?? 1;
     return { explicit: n, effective: n };
   }
 
-  return { explicit: null, effective: fallback > 0 ? fallback : 1 };
+  return { explicit: null, effective: null };
 }
 
 const codeFrom = (text: string): string | null => {
@@ -239,6 +263,16 @@ const nameFrom = (text: string): string | null => {
 
 function listNumberFrom(msg: string, maxCatalogLen: number): string | null {
   if (/^\d{1,2}$/.test(msg)) return msg;
+  const ordinals: Record<string, number> = {
+    primero: 1, primera: 1, primer: 1, segundo: 2, segunda: 2, tercer: 3, tercero: 3, tercera: 3,
+    cuarto: 4, cuarta: 4, quinto: 5, quinta: 5, sexto: 6, sexta: 6, septimo: 7, septima: 7,
+    octavo: 8, octava: 8, noveno: 9, novena: 9, decimo: 10, decima: 10, undecimo: 11,
+    undecima: 11, duodecimo: 12, duodecima: 12,
+  };
+  const ordinalText = msg.replace(/[¿?¡!,.;]/g, " ").replace(/\s+/g, " ").trim();
+  const ordinal = ordinalText.match(new RegExp(`^(?:(?:me interesa|quiero|escojo|elijo|selecciono)\\s+)?(?:(?:el|la)\\s+)?(${Object.keys(ordinals).join("|")})(?:\\s+por favor)?$`));
+  const ordinalNumber = ordinal ? ordinals[ordinal[1] ?? ""] : undefined;
+  if (ordinalNumber && ordinalNumber <= maxCatalogLen) return String(ordinalNumber);
   const names = Object.keys(MONTHS).join("|");
   const withoutDates = msg
     .replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ")
@@ -321,11 +355,15 @@ function specificApartmentInfo(apartment: Apartment, msg: string): string | null
 export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResult> {
   const msg = normalizeText(text);
   const dates = parseDates(text);
-  const fallbackGuests =
-    ctx.context.lastQuote?.slug === ctx.context.selectedSlug && ctx.context.lastQuote?.huespedes
-      ? ctx.context.lastQuote.huespedes
-      : 1;
-  const guests = guestsFrom(text, fallbackGuests);
+  let guests = guestsFrom(text);
+  if (
+    guests.explicit === null &&
+    ctx.context.pendingAvailabilityDates?.slug === ctx.context.selectedSlug &&
+    pendingGuestCount(text) !== null
+  ) {
+    const count = pendingGuestCount(text) as number;
+    guests = { explicit: count, effective: count };
+  }
   const code = codeFrom(text);
   const affirmative = isStrictAffirmative(text);
   const selected = ctx.context.selectedSlug ?? null;
@@ -337,14 +375,58 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
   if (dates.length === 2 && dates[1]! <= dates[0]!) {
     return { replies: ["La fecha de salida debe ser posterior a la fecha de ingreso. ¿Qué fechas deseas consultar?"], media: emptyMedia, handoff: false };
   }
+  if (dates.length === 2) delete ctx.context.pendingAvailabilityAlternative;
+  const pendingAlternative = ctx.context.pendingAvailabilityAlternative;
+  const alternativeDirection = has(msg, /\b(antes|previa|anterior)\b/) ? "antes" : has(msg, /\b(despues|posterior|siguiente)\b/) ? "después" : null;
+  if (
+    pendingAlternative && pendingAlternative.slug === ctx.context.selectedSlug &&
+    dates.length === 0 &&
+    (affirmative || alternativeDirection)
+  ) {
+    const option = pendingAlternative.options.length === 1
+      ? pendingAlternative.options[0]
+      : pendingAlternative.options.find((item) => item.relation === alternativeDirection);
+    if (!option) {
+      return { replies: ["¿Cuál fecha prefieres: la opción anterior o la posterior? 😊"], media: emptyMedia, handoff: false };
+    }
+    const result = await runTool(ctx, "consultar_disponibilidad", {
+      referencia: pendingAlternative.slug,
+      checkin: option.checkin,
+      checkout: option.checkout,
+      huespedes: pendingAlternative.huespedes,
+    });
+    if (!result.ok) return { replies: [customerToolText(result)], media: emptyMedia, handoff: Boolean(result.handoff) };
+    const quote = result.data as { noches?: number; total?: number; moneda?: string } | undefined;
+    return {
+      replies: [`✅ Esas fechas siguen disponibles: ingreso ${humanDate(option.checkin)} y salida ${humanDate(option.checkout)}${quote?.noches ? ` · ${quote.noches} noches` : ""}${quote?.total !== undefined ? ` · total ${money(quote.total, quote.moneda)}` : ""}. ¿Confirmas que prepare la pre-reserva?`],
+      media: emptyMedia,
+      handoff: false,
+    };
+  }
+  const pendingDates = ctx.context.pendingAvailabilityDates;
+  if (
+    pendingDates && pendingDates.slug === ctx.context.selectedSlug &&
+    dates.length === 0 &&
+    guests.explicit !== null &&
+    !has(msg, /catalogo|foto|imagen|ubicacion|cancel|asesor/)
+  ) {
+    const result = await runTool(ctx, "consultar_disponibilidad", {
+      checkin: pendingDates.checkin,
+      checkout: pendingDates.checkout,
+      huespedes: guests.explicit,
+    });
+    if (!result.ok) return { replies: [customerToolText(result)], media: emptyMedia, handoff: Boolean(result.handoff) };
+    const quote = result.data as { noches?: number; total?: number; moneda?: string } | undefined;
+    return {
+      replies: [`✅ Gracias. Revisé esas fechas para ${guests.explicit} huésped(es): están disponibles${quote?.noches ? ` por ${quote.noches} noches` : ""}${quote?.total !== undefined ? ` · total ${money(quote.total, quote.moneda)}` : ""}. ¿Confirmas que prepare la pre-reserva?`],
+      media: emptyMedia,
+      handoff: false,
+    };
+  }
   if (ctx.context.awaitingPhotoQuote && dates.length === 2 && !has(msg, /disponib|reserv|apartar|separar/)) {
     delete ctx.context.awaitingPhotoQuote;
     const result = await runTool(ctx, "cotizar", { checkin: dates[0], checkout: dates[1] });
     return { replies: [customerToolText(result)], media: emptyMedia, handoff: Boolean(result.handoff) };
-  }
-  if (ctx.context.awaitingPhotoQuote && !mentionsDates(text) && !has(msg, /foto|imagen/)) {
-    delete ctx.context.awaitingPhotoQuote;
-    await ctx.saveContext(ctx.context);
   }
   if (/\b\d{1,2}\/\d{1,2}\b/.test(text)) {
     const slashDates = [...text.matchAll(/\b(\d{1,2})\/(\d{1,2})\b/g)];
@@ -530,10 +612,6 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
         handoff: true,
       };
     }
-    if (result.media?.length && dates.length === 0) {
-      ctx.context.awaitingPhotoQuote = true;
-      await ctx.saveContext(ctx.context);
-    }
     return {
       replies: [`${customerToolText(result)}\n\nCuando realices el pago, envíame la foto o PDF del comprobante por aquí indicando tu código de pre-reserva.`],
       media: emptyMedia,
@@ -715,11 +793,30 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
         handoff: false,
       };
     }
+    if (!ctx.context.selectedSlug && targetRef) {
+      await runTool(ctx, "ver_departamento", { referencia: targetRef });
+    }
+    const availabilitySlug = ctx.context.selectedSlug;
+    if (guests.explicit === null) {
+      if (availabilitySlug) {
+        ctx.context.pendingAvailabilityDates = {
+          slug: availabilitySlug,
+          checkin: dates[0] as string,
+          checkout: dates[1] as string,
+        };
+        await ctx.saveContext(ctx.context);
+      }
+      return {
+        replies: ["Ya tengo las fechas. Para verificar disponibilidad y cotizar necesito saber cuántas personas se hospedarán (1 o 2). ¿Cuántas serán?"],
+        media: emptyMedia,
+        handoff: false,
+      };
+    }
     const result = await runTool(ctx, "consultar_disponibilidad", {
       ...(targetRef ? { referencia: targetRef } : {}),
       checkin: dates[0] as string,
       checkout: dates[1] as string,
-      huespedes: guests.effective,
+      huespedes: guests.explicit,
     });
     const data = result.data as { available?: boolean; noches?: number; total?: number } | undefined;
     if (!result.ok) {
@@ -860,8 +957,8 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
   if (has(msg, /\b(gracias|muchas gracias|excelente|genial|perfecto|ok)\b/)) {
     return {
       replies: [
-        selected
-          ? "¡Con gusto! Avísame si deseas ver fotos, cotizar fechas o consultar disponibilidad del departamento."
+          selected
+          ? "¡Me alegra que te guste! 😊 Si quieres, revisamos el precio o la disponibilidad para tus fechas."
           : "¡Con gusto! Si deseas ver el catálogo o consultar fechas, escríbeme por aquí.",
       ],
       media: emptyMedia,

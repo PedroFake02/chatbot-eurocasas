@@ -23,7 +23,7 @@ export const toolSchemas: ToolSchema[] = [
         type: "object",
         properties: {
           distrito: str("Distrito solicitado por el cliente, tal como lo escribió."),
-          huespedes: { type: "integer", description: "Cantidad de huéspedes (máximo 2)." },
+          huespedes: { type: "integer", description: "Filtra por capacidad solicitada. Máximo 2 huéspedes." },
         },
         additionalProperties: false,
       },
@@ -90,7 +90,7 @@ export const toolSchemas: ToolSchema[] = [
           referencia: str("Opcional: código/número/nombre. Si se omite usa el departamento seleccionado."),
           checkin: date("Fecha de ingreso."),
           checkout: date("Fecha de salida."),
-          huespedes: { type: "integer", description: "Cantidad de huéspedes (máximo 2)." },
+          huespedes: { type: "integer", description: "Cantidad positiva indicada expresamente por el cliente (máximo 2); no asumir 1 si falta." },
         },
         required: ["checkin", "checkout", "huespedes"],
         additionalProperties: false,

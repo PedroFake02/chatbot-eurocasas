@@ -55,6 +55,18 @@ async function apartmentFromArgs(ctx: ToolContext, referencia?: string): Promise
     const option = ctx.context.lastCatalog.find((item) => item.n === Number(ref));
     return option ? findApartment(option.slug) : null;
   }
+  const ordinalRefs: Record<string, number> = {
+    primero: 1, primera: 1, primer: 1, segundo: 2, segunda: 2, tercero: 3, tercera: 3, tercer: 3,
+    cuarto: 4, cuarta: 4, quinto: 5, quinta: 5, sexto: 6, sexta: 6, septimo: 7, septima: 7,
+    octavo: 8, octava: 8, noveno: 9, novena: 9, decimo: 10, decima: 10, undecimo: 11,
+    undecima: 11, duodecimo: 12, duodecima: 12,
+  };
+  const normalizedRef = normalizeText(ref).replace(/[¿?¡!,.;]/g, " ").replace(/\s+/g, " ").trim();
+  const ordinalMatch = normalizedRef.match(/^(?:(?:me interesa|quiero|escojo|elijo|selecciono)\s+)?(?:(?:el|la)\s+)?(primero|primera|primer|segundo|segunda|tercero|tercera|tercer|cuarto|cuarta|quinto|quinta|sexto|sexta|septimo|septima|octavo|octava|noveno|novena|decimo|decima|undecimo|undecima|duodecimo|duodecima)(?:\s+por favor)?$/);
+  if (ordinalMatch) {
+    const option = ctx.context.lastCatalog?.find((item) => item.n === ordinalRefs[ordinalMatch[1] ?? ""]);
+    if (option) return findApartment(option.slug);
+  }
   return findApartment(ref);
 }
 
@@ -62,6 +74,9 @@ async function saveSelected(ctx: ToolContext, apartment: Apartment): Promise<voi
   if (ctx.context.selectedSlug && ctx.context.selectedSlug !== apartment.slug) {
     delete ctx.context.pendingConfirmation;
     delete ctx.context.lastQuote;
+    delete ctx.context.pendingAvailabilityDates;
+    delete ctx.context.pendingAvailabilityAlternative;
+    delete ctx.context.awaitingPhotoQuote;
   }
   delete ctx.context.pendingPaymentOffer;
   ctx.context.selectedSlug = apartment.slug;
@@ -112,6 +127,21 @@ function catalogHighlights(apartment: Apartment): string[] {
     [/terraza/, "terraza"],
   ];
   return labels.filter(([pattern]) => pattern.test(features)).slice(0, 2).map(([, label]) => label);
+}
+
+function explicitGuestCount(text: string): number | null {
+  const normalized = normalizeText(text);
+  const combo = normalized.match(/(?<![-\d])(\d+)\s*(?:adultos?|personas?|huespedes?)\s*(?:y|\+|con)\s*(?<![-\d])(\d+)\s*(?:ninos?|menores?|bebes?|adultos?|personas?|huespedes?)/);
+  if (combo) return Number(combo[1]) + Number(combo[2]);
+  const unit = normalized.match(/(?<![-\d])(\d+)\s*(?:huesped(?:es)?|personas?|adultos?|ninos?|menores?|bebes?|invitados?)\b/);
+  if (unit) return Number(unit[1]);
+  const words: Record<string, number> = { uno: 1, una: 1, un: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5 };
+  const wordUnit = normalized.match(/\b(uno|una|un|dos|tres|cuatro|cinco)\s+(?:huesped(?:es)?|personas?|adultos?|ninos?|menores?|bebes?|invitados?)\b/);
+  if (wordUnit) return words[wordUnit[1] ?? ""] ?? null;
+  const prefix = normalized.match(/\b(?:somos|vamos|iremos|para)\s+(?<![-\d])(\d+)\b(?!\s*(?:de|del|al|noches?|dias?|soles?|\/|-))/);
+  if (prefix) return Number(prefix[1]);
+  const wordPrefix = normalized.match(/\b(?:somos|vamos|iremos|para)\s+(uno|una|un|dos|tres|cuatro|cinco)\b(?!\s*(?:de|del|al|noches?|dias?))/);
+  return wordPrefix ? words[wordPrefix[1] ?? ""] ?? null : null;
 }
 
 async function expireIfNeeded<T extends Reservation>(reservation: T): Promise<T> {
@@ -261,6 +291,16 @@ export async function enviarFotos(ctx: ToolContext, args: { referencia?: string 
   );
   await saveSelected(ctx, apartment);
 
+  const normalizedRequest = normalizeText(ctx.lastUserText);
+  const suppliedDateRange =
+    /\b\d{4}-\d{2}-\d{2}\b.*\b\d{4}-\d{2}-\d{2}\b/.test(normalizedRequest) ||
+    /\b\d{1,2}\s*(?:al|hasta|y|-|a)\s*\d{1,2}\s*(?:de\s+)?(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|setiembre|septiembre|octubre|noviembre|diciembre)\b/.test(normalizedRequest) ||
+    /\b\d{1,2}[/-]\d{1,2}\b.*\b\d{1,2}[/-]\d{1,2}\b/.test(normalizedRequest);
+  if (photos.length > 0 && !suppliedDateRange) {
+    ctx.context.awaitingPhotoQuote = true;
+    await ctx.saveContext(ctx.context);
+  }
+
   if (photos.length === 0) {
     return {
       ok: true,
@@ -290,6 +330,7 @@ export async function cotizar(
   const apartment = await apartmentFromArgs(ctx, args.referencia);
   if (!apartment) return { ok: false, text: NO_SELECTION };
 
+  delete ctx.context.awaitingPhotoQuote;
   delete ctx.context.pendingConfirmation;
   delete ctx.context.pendingPaymentOffer;
 
@@ -334,15 +375,43 @@ export async function consultarDisponibilidad(
   const apartment = await apartmentFromArgs(ctx, args.referencia);
   if (!apartment) return { ok: false, text: NO_SELECTION };
 
+  if (ctx.context.selectedSlug !== apartment.slug) await saveSelected(ctx, apartment);
   delete ctx.context.pendingConfirmation;
   delete ctx.context.pendingPaymentOffer;
-  ctx.context.selectedSlug = apartment.slug;
 
   const guests = Number(args.huespedes);
   if (!Number.isInteger(guests) || guests < 1) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(args.checkin) && /^\d{4}-\d{2}-\d{2}$/.test(args.checkout)) {
+      ctx.context.pendingAvailabilityDates = { slug: apartment.slug, checkin: args.checkin, checkout: args.checkout };
+    }
     await ctx.saveContext(ctx.context);
-    return { ok: false, text: "Indica la cantidad de huéspedes (1 o 2)." };
+    return { ok: false, text: "Indica la cantidad de huéspedes (1 o 2).", customerText: "Para revisar la disponibilidad necesito la cantidad de huéspedes (1 o 2). ¿Cuántas personas se hospedarán?" };
   }
+  const directlySpecifiedGuests = explicitGuestCount(ctx.lastUserText);
+  const pendingDates = ctx.context.pendingAvailabilityDates;
+  const bareGuestResponse = normalizeText(ctx.lastUserText).replace(/^solo\s+/, "").trim();
+  const repliedWithBareCount = pendingDates?.slug === apartment.slug
+    ? ({ "1": 1, uno: 1, una: 1, un: 1, "2": 2, dos: 2 } as Record<string, number>)[bareGuestResponse] ?? null
+    : null;
+  const pendingAlternative = ctx.context.pendingAvailabilityAlternative;
+  const alternativeConfirmed = pendingAlternative?.slug === apartment.slug &&
+    pendingAlternative.huespedes === guests &&
+    pendingAlternative.options.some((option) => option.checkin === args.checkin && option.checkout === args.checkout) &&
+    (isStrictAffirmative(ctx.lastUserText) || /\b(antes|previa|anterior|despues|posterior|siguiente)\b/.test(normalizeText(ctx.lastUserText)));
+  const explicitlySpecified = directlySpecifiedGuests ?? repliedWithBareCount ?? (alternativeConfirmed ? guests : null);
+  if (explicitlySpecified === null || explicitlySpecified !== guests) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(args.checkin) && /^\d{4}-\d{2}-\d{2}$/.test(args.checkout)) {
+      ctx.context.pendingAvailabilityDates = { slug: apartment.slug, checkin: args.checkin, checkout: args.checkout };
+      await ctx.saveContext(ctx.context);
+    }
+    return {
+      ok: false,
+      text: "No verifiques disponibilidad hasta que el cliente indique expresamente cuántas personas se hospedarán. No deduzcas ni uses un valor predeterminado.",
+      customerText: "Ya tengo las fechas. Para verificar el calendario, ¿cuántas personas se hospedarán? (1 o 2)",
+      data: { awaitingGuests: true },
+    };
+  }
+  delete ctx.context.pendingAvailabilityDates;
   if (guests > apartment.capacidad || guests > 2) {
     await ctx.saveContext(ctx.context);
     await createHandoff(
@@ -403,6 +472,9 @@ export async function consultarDisponibilidad(
         : "No encontré fechas cercanas libres que pudiera verificar en el calendario.",
       "¿Alguna de estas opciones te sirve?",
     ].join("\n\n");
+    ctx.context.pendingAvailabilityAlternative = alternatives.length
+      ? { slug: apartment.slug, huespedes: guests, options: alternatives }
+      : undefined;
     await ctx.saveContext(ctx.context);
     return {
       ok: true,
@@ -413,6 +485,8 @@ export async function consultarDisponibilidad(
   }
 
   const token = `conf_${Math.random().toString(36).slice(2, 10)}`;
+  delete ctx.context.pendingAvailabilityAlternative;
+  delete ctx.context.pendingAvailabilityDates;
   ctx.context.pendingConfirmation = {
     token,
     slug: apartment.slug,

@@ -126,6 +126,7 @@ const SCENARIOS = [
       { text: "Hola", expect: [/departamentos disponibles/i] },
       { text: "EC-LIN-606", expect: [/EC-LIN-606/i] },
       { text: "fotos", expect: [/qué te parece/i], reject: [/cotiz/i], minMedia: 1 },
+      { text: "Genial, se ve acogedor", expect: [/me alegra/i], reject: [/ver fotos|fotos/i] },
       { text: "Del 10 al 13 de junio", expect: [/cotización|cotizacion|total/i] },
     ],
   },
@@ -145,6 +146,7 @@ const SCENARIOS = [
     steps: [
       { text: "Hola", expect: [/departamentos/i, /1\./, /Responde con el número|número/i] },
       { text: "1", expect: [/EC-|Lince|Miraflores|San Isidro/i], reject: [/S\/\s?\d/] },
+      { text: "el primero", expect: [/EC-|Lince|Miraflores|San Isidro/i], reject: [/catálogo|elige una opción/i] },
     ],
   },
   {
@@ -154,6 +156,18 @@ const SCENARIOS = [
       { text: "1", expect: [/catálogo|elige|opción/i], reject: [/S\/\s?120/] },
       { text: "Hola", expect: [/departamentos/i] },
       { text: "99", expect: [/no aparece|válid[oa]/i] },
+    ],
+  },
+  {
+    name: "2b. Disponibilidad exige huéspedes explícitos y retoma fechas pendientes",
+    phone: phoneFor(20),
+    steps: [
+      { text: "Hola", expect: [/departamentos/i] },
+      { text: "EC-LIN-606", expect: [/EC-LIN-606/i] },
+      { text: "Quiero reservar", expect: [/fechas de ingreso y salida/i] },
+      { text: `Del ${r1.start} al ${r1.end}`, expect: [/cuántas personas|cantidad de huéspedes/i], reject: [/disponible|ocupado|pre-reserva/i] },
+      { text: "0 personas", expect: [/cantidad de huéspedes|cuántas personas/i], reject: [/disponible|ocupado|pre-reserva/i] },
+      { text: "2", expect: [/disponible|ocupado|calendario|no pude confirmar/i] },
     ],
   },
   {
@@ -257,7 +271,9 @@ const SCENARIOS = [
       { text: "EC-LIN-606", expect: [/EC-LIN-606/i], reject: [/S\/\s?\d/] },
       { text: `Del ${r2.start} al ${r2.end} para 2 personas`, expect: [/disponibles/i] },
       { text: "Sí, Juan Pérez", expect: [/EC-[A-Z0-9]{5,8}/, /pre-reserva/i] },
-      { text: `¿Está disponible EC-LIN-606 del ${r2.start} al ${r2.end}?`, phone: phoneFor(19), expect: [/está ocupado/i, /Antes:|Después:/i] },
+      { text: `¿Está disponible EC-LIN-606 del ${r2.start} al ${r2.end} para 2 personas?`, phone: phoneFor(19), expect: [/está ocupado/i, /Antes:|Después:/i] },
+      { text: "Sí, claro, me parecen bien", phone: phoneFor(19), expect: [/anterior o posterior|cuál fecha prefieres/i], reject: [/Puedo mostrarte el catálogo/i] },
+      { text: "Sí, la de después", phone: phoneFor(19), expect: [/disponible|ocupado|fechas libres/i], reject: [/Puedo mostrarte el catálogo/i] },
       { text: "Sí", expect: [/Yape|Plin|BBVA/i] },
       { text: "", tipo: "image", expect: [/comprobante/i, /validación|revisión/i] },
       { text: "¿Cómo va mi pago?", expect: [/revisión|pendiente de validación/i] },

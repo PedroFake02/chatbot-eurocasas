@@ -2,7 +2,7 @@ import { one, query } from "../db.js";
 import { config, useLlm } from "../config.js";
 import { errorMessage, log } from "../util.js";
 import { runLlm } from "./llm.js";
-import { runDemo } from "./demo.js";
+import { isCriticalAvailabilityTurn, runDemo } from "./demo.js";
 import type { ConversationContext, ToolMedia } from "../types.js";
 
 export type AgentTurnInput = {
@@ -48,6 +48,10 @@ export async function runAgent(input: AgentTurnInput): Promise<AgentTurnOutput> 
   };
 
   if (useLlm()) {
+    if (isCriticalAvailabilityTurn(context, input.text)) {
+      const guarded = await runDemo(toolContext, input.text);
+      return { ...guarded, mode: "demo" };
+    }
     try {
       const result = await runLlm(toolContext, input.text, input.history);
       return { ...result, mode: "llm" };
