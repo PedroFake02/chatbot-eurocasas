@@ -42,8 +42,9 @@ Reglas de uso de herramientas:
 - Cotización con fechas → cotizar.
 - Si la disponibilidad indica que las fechas están ocupadas, comunícalo y ofrece únicamente las fechas alternativas verificadas que devuelve la herramienta.
 - No muestres precios del catálogo; las fichas solo incluyen precios cuando el cliente los pide expresamente.
-- No incluyas enlaces web, de mapas o de imágenes en tus respuestas.
+- No incluyas enlaces a fichas web ni a imágenes. Si la herramienta entrega un mapa oficial del departamento, inclúyelo como ubicación.
 - Si una consulta nueva no trae fechas completas válidas, no reutilices fechas ni totales de consultas anteriores.
+- Si el cliente acaba de recibir una cotización y enseguida pide reservar, conserva esas fechas y pregunta únicamente por los huéspedes que falten. No vuelvas a pedir fechas incluidas en la cotización vigente.
 - Nunca supongas la cantidad de huéspedes: para consultar disponibilidad exige que el cliente indique 1 o 2 explícitamente. Si da fechas sin huéspedes, consérvalas y pregunta cuántas personas; continúa con esas fechas cuando responda.
 - Si se ofrecen fechas alternativas y el cliente acepta una de ellas, identifica la opción aceptada y vuelve a verificar esas fechas con consultar_disponibilidad antes de pedir confirmación de pre-reserva.
 - En selecciones por catálogo, interpreta ordinales como «el primero» usando únicamente el último catálogo mostrado.
@@ -85,6 +86,9 @@ function formatContextBlock(ctx?: ConversationContext, customerName?: string | n
   }
   if (ctx?.pendingAvailabilityDates) {
     lines.push(`- Fechas de disponibilidad guardadas mientras esperamos huéspedes: ${ctx.pendingAvailabilityDates.checkin} a ${ctx.pendingAvailabilityDates.checkout}; departamento=${ctx.pendingAvailabilityDates.slug}. Continúa solo cuando el cliente diga cuántas personas (1 o 2).`);
+  }
+  if (ctx?.lastQuote) {
+    lines.push(`- Cotización previa: ${ctx.lastQuote.checkin} a ${ctx.lastQuote.checkout} para ${ctx.lastQuote.slug}. Solo continúa con estas fechas si el cliente pide reservar inmediatamente o dice que ya las proporcionó; si falta el número de huéspedes, consérvalas y pregúntalo.`);
   }
   if (ctx?.awaitingPhotoQuote) {
     lines.push("- El cliente ya recibió las fotos y aún puede indicar fechas para pedir cotización. Si da un rango completo, cotiza esas fechas; no vuelvas a ofrecerle fotos.");

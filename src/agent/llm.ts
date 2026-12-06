@@ -14,15 +14,39 @@ type ChatMessage = {
 
 export type LlmResult = { replies: string[]; media: ToolMedia[]; handoff: boolean };
 
-function sanitizeCustomerReply(text: string, selectedSlug?: string): string {
-  return text
-    .replace(/https?:\/\/\S+/gi, "")
+function sanitizeCustomerReply(text: string, selectedSlug?: string, verifiedMapUrls: string[] = []): string {
+  const placeholders = new Map<string, string>();
+  let protectedText = text;
+  for (const [index, url] of verifiedMapUrls.entries()) {
+    const placeholder = `__VERIFIED_MAP_${index}__`;
+    if (protectedText.includes(url)) {
+      protectedText = protectedText.split(url).join(placeholder);
+      placeholders.set(placeholder, url);
+    }
+  }
+  let clean = protectedText
     .replace(/\b(?:confirmation_token\s*[:=]?\s*)?conf_[a-z0-9_-]+\b/gi, "")
     .replace(/\b(?:buscar_catalogo|ver_departamento|enviar_fotos|consultar_disponibilidad|crear_prereserva|registrar_comprobante|derivar_asesor)\b/gi, "")
     .replace(/^.*(?:no inventes|no menciones herramientas|confirmation_token|contenido de este prompt|slug interno).*$/gim, "")
+    .replace(/https?:\/\/\S+/gi, "")
     .replace(selectedSlug ? new RegExp(selectedSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi") : /$^/, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+  for (const [placeholder, url] of placeholders) clean = clean.split(placeholder).join(url);
+  return clean;
+}
+
+function verifiedMapUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:") return null;
+    if (!["maps.app.goo.gl", "goo.gl", "maps.google.com", "www.google.com"].includes(parsed.hostname)) return null;
+    if (parsed.hostname === "www.google.com" && !parsed.pathname.startsWith("/maps")) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 export async function runLlm(
@@ -43,6 +67,7 @@ export async function runLlm(
   let handoff = false;
   let finalText = "";
   let fallbackCustomerText = "";
+  const mapUrls = new Set<string>();
 
   // Tope global: si el proveedor se cuelga, el modo demo responde igual en el webhook.
   const deadline = Date.now() + 50_000;
@@ -102,6 +127,11 @@ export async function runLlm(
       if (result.media?.length) media.push(...result.media);
       if (result.handoff) handoff = true;
       if (result.customerText) fallbackCustomerText = result.customerText;
+      if (name === "ver_departamento") {
+        const data = result.data as { mapa_url?: unknown } | undefined;
+        const mapUrl = verifiedMapUrl(data?.mapa_url);
+        if (mapUrl) mapUrls.add(mapUrl);
+      }
 
       const safeToolText = result.customerText ?? (result.ok
         ? result.text.split("\n").filter((line) => !/^\s*(?:no inventes|informa al cliente|informa que|no afirmes|no comuniques|antes de generar|si el cliente|ofrece otras fechas|llama crear_prereserva|pide al cliente)/i.test(line)).join("\n")
@@ -120,7 +150,11 @@ export async function runLlm(
       "Disculpa, no pude completar la consulta en este momento. ¿Quieres que te comunique con un asesor?";
   }
 
-  finalText = sanitizeCustomerReply(finalText, ctx.context.selectedSlug);
+  const verifiedMapUrls = [...mapUrls];
+  finalText = sanitizeCustomerReply(finalText, ctx.context.selectedSlug, verifiedMapUrls);
+  for (const url of verifiedMapUrls) {
+    if (!finalText.includes(url)) finalText = `${finalText}\n📍 Ubicación en Google Maps: ${url}`;
+  }
   if (!finalText) {
     finalText = fallbackCustomerText || "Disculpa, no pude completar la consulta. ¿Quieres que te comunique con un asesor?";
   }

@@ -106,6 +106,7 @@ function detailLines(apartment: Apartment, lastUserText: string): string {
     `👥 Hasta ${apartment.capacidad} huéspedes${apartment.habitaciones ? ` · 🛏️ ${apartment.habitaciones} habitación(es)` : ""}${apartment.camas ? ` · ${apartment.camas} cama(s)` : ""}${apartment.banos ? ` · 🚿 ${apartment.banos} baño(s)` : ""}`,
     apartment.amenidades.length ? `🌟 ${apartment.amenidades.slice(0, 7).join(" · ")}` : "",
     apartment.referencia ? `📍 ${apartment.referencia}` : "",
+    apartment.mapa_url ? `🗺️ Ubicación en Google Maps: ${apartment.mapa_url}` : "",
     /precio|cuesta|tarifa|costo|limpieza/i.test(lastUserText)
       ? `Precio referencial: ${money(apartment.precio_base, apartment.moneda)} por noche`
       : "",
@@ -277,7 +278,11 @@ export async function verDepartamento(ctx: ToolContext, args: { referencia?: str
     };
   }
   await saveSelected(ctx, apartment);
-  return { ok: true, text: detailLines(apartment, ctx.lastUserText), data: { slug: apartment.slug, codigo: apartment.codigo } };
+  return {
+    ok: true,
+    text: detailLines(apartment, ctx.lastUserText),
+    data: { slug: apartment.slug, codigo: apartment.codigo, mapa_url: apartment.mapa_url },
+  };
 }
 
 /* 3. Fotografías ----------------------------------------------------------- */
@@ -330,6 +335,7 @@ export async function cotizar(
   const apartment = await apartmentFromArgs(ctx, args.referencia);
   if (!apartment) return { ok: false, text: NO_SELECTION };
 
+  if (ctx.context.selectedSlug !== apartment.slug) await saveSelected(ctx, apartment);
   delete ctx.context.awaitingPhotoQuote;
   delete ctx.context.pendingConfirmation;
   delete ctx.context.pendingPaymentOffer;
@@ -337,7 +343,7 @@ export async function cotizar(
   const quote = await quoteStay(apartment, args.checkin, args.checkout);
   if ("error" in quote) {
     await ctx.saveContext(ctx.context);
-    return { ok: false, text: quote.error };
+    return { ok: false, text: quote.error, customerText: `⚠️ ${quote.error} Si quieres, revisamos otras fechas.` };
   }
 
   ctx.context.selectedSlug = apartment.slug;
@@ -345,26 +351,27 @@ export async function cotizar(
     slug: apartment.slug,
     checkin: quote.checkin,
     checkout: quote.checkout,
-    huespedes: ctx.context.lastQuote?.slug === apartment.slug ? ctx.context.lastQuote.huespedes : 0,
+    huespedes: 0,
     noches: quote.noches,
     precioNoche: quote.precioNoche,
     limpieza: quote.limpieza,
     total: quote.total,
+    turno: ctx.turno,
   };
   await ctx.saveContext(ctx.context);
 
-  const lines = [
-    `Cotización de ${apartment.nombre} (${apartment.codigo})`,
-    `Ingreso: ${humanDate(quote.checkin)}`,
-    `Salida: ${humanDate(quote.checkout)}`,
-    `Noches: ${quote.noches}`,
-    `Tarifa promedio: ${money(quote.precioNoche, apartment.moneda)} por noche (subtotal ${money(quote.subtotalNoches, apartment.moneda)})`,
-    quote.limpieza > 0 ? `Limpieza: ${money(quote.limpieza, apartment.moneda)}` : "",
-    `Total: ${money(quote.total, apartment.moneda)}`,
+  const customerText = [
+    `🧾 *Cotización · ${apartment.nombre} (${apartment.codigo})*`,
+    `📅 Ingreso: ${humanDate(quote.checkin)}`,
+    `📅 Salida: ${humanDate(quote.checkout)}`,
+    `🌙 Estadía: ${quote.noches} noches`,
+    `💵 Tarifa: ${money(quote.precioNoche, apartment.moneda)} por noche · subtotal ${money(quote.subtotalNoches, apartment.moneda)}`,
+    quote.limpieza > 0 ? `🧹 Limpieza: ${money(quote.limpieza, apartment.moneda)}` : "",
+    `💰 *Total: ${money(quote.total, apartment.moneda)}*`,
     "",
-    "La cotización está sujeta a disponibilidad y considera únicamente los cargos indicados.",
-  ];
-  return { ok: true, text: lines.filter(Boolean).join("\n"), data: quote };
+    "✨ Cotización sujeta a disponibilidad. ¿Quieres que verifique estas fechas para tu reserva?",
+  ].filter(Boolean).join("\n");
+  return { ok: true, text: customerText, customerText, data: quote };
 }
 
 /* 5. Disponibilidad -------------------------------------------------------- */
@@ -455,7 +462,7 @@ export async function consultarDisponibilidad(
       ok: false,
       handoff: true,
       text: `No fue posible verificar la disponibilidad (${availability.reason ?? "calendarios no disponibles"}). No afirmes que está disponible: informa que no se pudo confirmar y que un asesor te atenderá.`,
-      customerText: `⚠️ No pude confirmar esas fechas porque ${customerReason}. No voy a marcar la reserva como disponible. Ya derivé la consulta a un asesor para que la valide y te escriba por este chat.`,
+      customerText: `⚠️ No pude confirmar esas fechas porque ${customerReason}. No marcaré la reserva como disponible. Ya derivé la consulta a un asesor para que la valide y te escriba por este chat.`,
       data: availability,
     };
   }
@@ -466,11 +473,11 @@ export async function consultarDisponibilidad(
         `${range.relation === "antes" ? "Antes" : "Después"}: ingreso ${humanDate(range.checkin)} y salida ${humanDate(range.checkout)}.`,
     );
     const customerText = [
-      `El departamento está ocupado para las fechas solicitadas (${humanDate(args.checkin)} al ${humanDate(args.checkout)}).`,
+      `📅 El departamento está ocupado del ${humanDate(args.checkin)} al ${humanDate(args.checkout)}.`,
       suggestions.length
-        ? `Las fechas libres más cercanas para una estadía de ${quote.noches} noches son:\n${suggestions.join("\n")}`
-        : "No encontré fechas cercanas libres que pudiera verificar en el calendario.",
-      "¿Alguna de estas opciones te sirve?",
+        ? `✨ Fechas libres cercanas para ${quote.noches} noches:\n${suggestions.map((suggestion) => `• ${suggestion}`).join("\n")}`
+        : "No encontré otras fechas cercanas que pueda verificar.",
+      "¿Cuál opción prefieres? 😊",
     ].join("\n\n");
     ctx.context.pendingAvailabilityAlternative = alternatives.length
       ? { slug: apartment.slug, huespedes: guests, options: alternatives }
@@ -507,22 +514,29 @@ export async function consultarDisponibilidad(
     precioNoche: quote.precioNoche,
     limpieza: quote.limpieza,
     total: quote.total,
+    turno: ctx.turno,
   };
   await ctx.saveContext(ctx.context);
 
   const lines = [
-    `Disponible (fuentes: ${availability.sources.join(", ")}).`,
-    `Departamento: ${apartment.nombre} (${apartment.codigo})`,
-    `Ingreso: ${humanDate(quote.checkin)}`,
-    `Salida: ${humanDate(quote.checkout)}`,
-    `Noches: ${quote.noches} — Huéspedes: ${guests}`,
-    quote.limpieza > 0 ? `Limpieza: ${money(quote.limpieza, apartment.moneda)}` : "",
-    `Total: ${money(quote.total, apartment.moneda)}`,
-    `Plazo de pago tras generar la pre-reserva: ${config.paymentHoldHours} horas.`,
+    `✅ *Fechas disponibles · ${apartment.codigo}*`,
+    `📅 Ingreso: ${humanDate(quote.checkin)}`,
+    `📅 Salida: ${humanDate(quote.checkout)}`,
+    `🌙 ${quote.noches} noches · 👥 ${guests} huésped(es)`,
+    quote.limpieza > 0 ? `🧹 Limpieza: ${money(quote.limpieza, apartment.moneda)}` : "",
+    `💰 *Total: ${money(quote.total, apartment.moneda)}*`,
+    `⏳ Plazo para pagar después de crear la pre-reserva: ${config.paymentHoldHours} horas.`,
     "",
     `Antes de generar la pre-reserva presenta este resumen y pide confirmación expresa (junto con nombre y apellidos si aún no los dio). Si el cliente confirma inequívocamente, llama crear_prereserva con confirmation_token="${token}" y su nombre completo. Una pregunta o un mensaje ambiguo no son confirmación.`,
   ].filter(Boolean);
-  return { ok: true, text: lines.join("\n"), data: { ...quote, token, sources: availability.sources } };
+  const customerText = [
+    `✅ *Fechas disponibles · ${apartment.codigo}*`,
+    `📅 ${humanDate(quote.checkin)} al ${humanDate(quote.checkout)} · ${quote.noches} noches`,
+    `👥 ${guests} huésped(es) · 💰 *Total: ${money(quote.total, apartment.moneda)}*`,
+    quote.limpieza > 0 ? `🧹 Limpieza incluida: ${money(quote.limpieza, apartment.moneda)}` : "",
+    "¿Confirmas que prepare la pre-reserva?",
+  ].filter(Boolean).join("\n");
+  return { ok: true, text: lines.join("\n"), customerText, data: { ...quote, token, sources: availability.sources } };
 }
 
 /* 6. Pre-reserva ----------------------------------------------------------- */
@@ -667,6 +681,7 @@ export async function crearPrereserva(
       "",
       "Informa que es una PRE-RESERVA (aún no es una reserva confirmada), que tiene plazo limitado para pagar y pregunta si desea conocer los métodos de pago.",
     ].join("\n"),
+    customerText: `🎉 *Pre-reserva registrada: ${reservation.codigo}*\n🏠 ${apartment.nombre} (${apartment.codigo})\n📅 ${humanDate(dayText(reservation.checkin_txt, reservation.checkin))} al ${humanDate(dayText(reservation.checkout_txt, reservation.checkout))}\n👥 ${reservation.huespedes} huésped(es) · 💰 ${money(reservation.total, reservation.moneda)}\n⏳ Paga antes del ${humanDate(reservation.expira_en)} a las ${humanTime(reservation.expira_en)}.\n\nEs una pre-reserva, todavía no está confirmada. ¿Te envío los métodos de pago? 😊`,
     data: { codigo: reservation.codigo, total: reservation.total, expira_en: reservation.expira_en },
   };
 }

@@ -25,11 +25,17 @@ function pendingGuestCount(text: string): number | null {
   return values[normalized] ?? null;
 }
 
-export function isCriticalAvailabilityTurn(context: ToolContext["context"], text: string): boolean {
+export function isCriticalAvailabilityTurn(context: ToolContext["context"], text: string, turno?: number): boolean {
   const msg = normalizeText(text);
   const dates = parseDates(text);
   const guests = guestsFrom(text);
   const affirmative = isStrictAffirmative(text);
+  const wantsReservation = /\b(reserv\w*|apartar|separar)\b/.test(msg);
+  const explicitlyRefersToPriorDates = /\bya te (?:di|dije|habia dado|pase|indique) (?:las )?fechas\b/.test(msg);
+  const lastQuote = context.lastQuote;
+  const quoteContinuation = Boolean(lastQuote && lastQuote.slug === context.selectedSlug &&
+    ((lastQuote.turno !== undefined && turno === lastQuote.turno + 1) || explicitlyRefersToPriorDates));
+  if (wantsReservation && quoteContinuation) return true;
   const direction = /\b(antes|previa|anterior|despues|posterior|siguiente)\b/.test(msg);
   const pendingAlternative = context.pendingAvailabilityAlternative;
   if (pendingAlternative && pendingAlternative.slug === context.selectedSlug && dates.length === 0 && (affirmative || direction)) return true;
@@ -319,6 +325,7 @@ function specificApartmentInfo(apartment: Apartment, msg: string): string | null
     return [
       `📍 *${apartment.nombre}* · ${apartment.codigo} está en ${apartment.distrito}.`,
       apartment.referencia ? `Referencia: ${apartment.referencia}` : "",
+      apartment.mapa_url ? `🗺️ Ubicación en Google Maps: ${apartment.mapa_url}` : "",
       "",
       "¿Te gustaría ver las fotos o revisar fechas? 😊",
     ]
@@ -352,6 +359,24 @@ function specificApartmentInfo(apartment: Apartment, msg: string): string | null
   return null;
 }
 
+async function availabilityReply(
+  ctx: ToolContext,
+  checkin: string,
+  checkout: string,
+  guests: number,
+): Promise<DemoResult> {
+  const result = await runTool(ctx, "consultar_disponibilidad", { checkin, checkout, huespedes: guests });
+  if (!result.ok) return { replies: [customerToolText(result)], media: [], handoff: Boolean(result.handoff) };
+  if ((result.data as { available?: boolean } | undefined)?.available === false) {
+    return { replies: [result.customerText ?? "📅 Esas fechas están ocupadas. ¿Quieres que revise otras opciones? 😊"], media: [], handoff: false };
+  }
+  return {
+    replies: [result.customerText ?? "✅ Las fechas están disponibles. ¿Quieres que prepare la pre-reserva?"],
+    media: [],
+    handoff: Boolean(result.handoff),
+  };
+}
+
 export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResult> {
   const msg = normalizeText(text);
   const dates = parseDates(text);
@@ -370,12 +395,29 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
   const emptyMedia: ToolMedia[] = [];
 
   if (mentionsDates(text) && dates.length === 0) {
-    return { replies: ["Esas fechas no son válidas. ¿Me indicas el ingreso y la salida con el mes escrito (por ejemplo, del 10 al 13 de junio)?"], media: emptyMedia, handoff: false };
+    return { replies: ["⚠️ Esas fechas no parecen válidas. ¿Me indicas el ingreso y la salida con el mes escrito? (Ejemplo: del 10 al 13 de junio)"], media: emptyMedia, handoff: false };
   }
   if (dates.length === 2 && dates[1]! <= dates[0]!) {
-    return { replies: ["La fecha de salida debe ser posterior a la fecha de ingreso. ¿Qué fechas deseas consultar?"], media: emptyMedia, handoff: false };
+    return { replies: ["⚠️ La fecha de salida debe ser posterior al ingreso. ¿Qué fechas deseas consultar? 📅"], media: emptyMedia, handoff: false };
   }
   if (dates.length === 2) delete ctx.context.pendingAvailabilityAlternative;
+  const reservationIntent = has(msg, /\b(reserv\w*|apartar|separar)\b/);
+  const quote = ctx.context.lastQuote;
+  const explicitPriorDates = /\bya te (?:di|dije|habia dado|pase|indique) (?:las )?fechas\b/.test(msg);
+  const quoteContinuation = Boolean(quote && quote.slug === ctx.context.selectedSlug &&
+    ((quote.turno !== undefined && ctx.turno === quote.turno + 1) || explicitPriorDates));
+  if (reservationIntent && quoteContinuation && quote) {
+    ctx.context.pendingAvailabilityDates = { slug: quote.slug, checkin: quote.checkin, checkout: quote.checkout };
+    await ctx.saveContext(ctx.context);
+    if (guests.explicit === null) {
+      return {
+        replies: [`📅 Sí, conservo las fechas cotizadas: ${humanDate(quote.checkin)} al ${humanDate(quote.checkout)}. Para revisar el calendario, ¿cuántas personas se hospedarán? (1 o 2) 👥`],
+        media: emptyMedia,
+        handoff: false,
+      };
+    }
+    return availabilityReply(ctx, quote.checkin, quote.checkout, guests.explicit);
+  }
   const pendingAlternative = ctx.context.pendingAvailabilityAlternative;
   const alternativeDirection = has(msg, /\b(antes|previa|anterior)\b/) ? "antes" : has(msg, /\b(despues|posterior|siguiente)\b/) ? "después" : null;
   if (
@@ -389,39 +431,26 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     if (!option) {
       return { replies: ["¿Cuál fecha prefieres: la opción anterior o la posterior? 😊"], media: emptyMedia, handoff: false };
     }
-    const result = await runTool(ctx, "consultar_disponibilidad", {
-      referencia: pendingAlternative.slug,
-      checkin: option.checkin,
-      checkout: option.checkout,
-      huespedes: pendingAlternative.huespedes,
-    });
-    if (!result.ok) return { replies: [customerToolText(result)], media: emptyMedia, handoff: Boolean(result.handoff) };
-    const quote = result.data as { noches?: number; total?: number; moneda?: string } | undefined;
+    return availabilityReply(ctx, option.checkin, option.checkout, pendingAlternative.huespedes);
+  }
+  const pendingDates = ctx.context.pendingAvailabilityDates;
+  if (
+    pendingDates && pendingDates.slug === ctx.context.selectedSlug && dates.length === 0 &&
+    guests.explicit === null && reservationIntent
+  ) {
     return {
-      replies: [`✅ Esas fechas siguen disponibles: ingreso ${humanDate(option.checkin)} y salida ${humanDate(option.checkout)}${quote?.noches ? ` · ${quote.noches} noches` : ""}${quote?.total !== undefined ? ` · total ${money(quote.total, quote.moneda)}` : ""}. ¿Confirmas que prepare la pre-reserva?`],
+      replies: [`📅 Mantengo las fechas del ${humanDate(pendingDates.checkin)} al ${humanDate(pendingDates.checkout)}. Solo me falta saber cuántas personas se hospedarán (1 o 2). 😊`],
       media: emptyMedia,
       handoff: false,
     };
   }
-  const pendingDates = ctx.context.pendingAvailabilityDates;
   if (
     pendingDates && pendingDates.slug === ctx.context.selectedSlug &&
     dates.length === 0 &&
     guests.explicit !== null &&
     !has(msg, /catalogo|foto|imagen|ubicacion|cancel|asesor/)
   ) {
-    const result = await runTool(ctx, "consultar_disponibilidad", {
-      checkin: pendingDates.checkin,
-      checkout: pendingDates.checkout,
-      huespedes: guests.explicit,
-    });
-    if (!result.ok) return { replies: [customerToolText(result)], media: emptyMedia, handoff: Boolean(result.handoff) };
-    const quote = result.data as { noches?: number; total?: number; moneda?: string } | undefined;
-    return {
-      replies: [`✅ Gracias. Revisé esas fechas para ${guests.explicit} huésped(es): están disponibles${quote?.noches ? ` por ${quote.noches} noches` : ""}${quote?.total !== undefined ? ` · total ${money(quote.total, quote.moneda)}` : ""}. ¿Confirmas que prepare la pre-reserva?`],
-      media: emptyMedia,
-      handoff: false,
-    };
+    return availabilityReply(ctx, pendingDates.checkin, pendingDates.checkout, guests.explicit);
   }
   if (ctx.context.awaitingPhotoQuote && dates.length === 2 && !has(msg, /disponib|reserv|apartar|separar/)) {
     delete ctx.context.awaitingPhotoQuote;
@@ -767,17 +796,8 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
       checkout: dates[1] as string,
     });
     if (!result.ok) return { replies: [customerToolText(result)], media: emptyMedia, handoff: false };
-    const quote = result.data as
-      | { noches: number; precioNoche: number; subtotalNoches?: number; limpieza: number; total: number }
-      | undefined;
-    if (!quote) return { replies: [customerToolText(result)], media: emptyMedia, handoff: false };
-    const subtotal = quote.subtotalNoches ?? quote.noches * quote.precioNoche;
     return {
-      replies: [
-        `Te comparto la cotización:\n\n${quote.noches} noches = ${money(subtotal)}${
-          quote.limpieza > 0 ? `\nLimpieza: ${money(quote.limpieza)}` : ""
-        }\nTotal: ${money(quote.total)}\n\nEs una cotización sujeta a disponibilidad. ¿Quieres que verifique las fechas?`,
-      ],
+      replies: [customerToolText(result)],
       media: emptyMedia,
       handoff: false,
     };
@@ -807,7 +827,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
         await ctx.saveContext(ctx.context);
       }
       return {
-        replies: ["Ya tengo las fechas. Para verificar disponibilidad y cotizar necesito saber cuántas personas se hospedarán (1 o 2). ¿Cuántas serán?"],
+        replies: ["📅 Ya tengo las fechas. Para verificar disponibilidad y cotizar necesito saber cuántas personas se hospedarán (1 o 2). ¿Cuántas serán? 👥"],
         media: emptyMedia,
         handoff: false,
       };
@@ -833,7 +853,7 @@ export async function runDemo(ctx: ToolContext, text: string): Promise<DemoResul
     }
     return {
       replies: [
-        `¡Buenas noticias! Las fechas están disponibles (${data?.noches ?? "varias"} noches). ¿Quieres que te prepare la cotización?`,
+        `✅ ¡Buenas noticias! Las fechas están disponibles (${data?.noches ?? "varias"} noches). ¿Quieres que prepare la pre-reserva? 😊`,
       ],
       media: emptyMedia,
       handoff: false,

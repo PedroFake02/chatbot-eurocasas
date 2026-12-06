@@ -70,6 +70,8 @@ export type ConversationContext = {
     precioNoche: number;
     limpieza: number;
     total: number;
+    /** Turno en que se emitió la cotización; permite solo continuarla en el turno inmediato. */
+    turno?: number;
   };
   pendingConfirmation?: {
     token: string;

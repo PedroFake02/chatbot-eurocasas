@@ -105,6 +105,7 @@ const dayOffset = Number(RUN_TAG) % 120;
 const r1 = futureRange(dayOffset, 3);
 const r2 = futureRange(dayOffset + 10, 3);
 const r3 = futureRange(dayOffset + 20, 3);
+const reserveRange = futureRange(dayOffset + 60, 5);
 
 const sharedVars = {};
 
@@ -138,6 +139,19 @@ const SCENARIOS = [
       { text: "EC-LIN-606", expect: [/EC-LIN-606/i] },
       { text: `Cotiza del ${r1.start} al ${r1.end}`, expect: [/cotización|cotizacion/i, /total/i] },
       { text: "Quiero cotizar", expect: [/fechas de ingreso y salida|indícame tus fechas/i], reject: [/total|2028-/i] },
+    ],
+  },
+  {
+    name: "0d. Reserva continúa desde una cotización, exige huéspedes y confirma la pre-reserva",
+    phone: phoneFor(21),
+    steps: [
+      { text: "Hola", expect: [/departamentos/i] },
+      { text: "EC-LIN-POOL-202", expect: [/EC-LIN-POOL-202/i] },
+      { text: `Cotiza del ${reserveRange.start} al ${reserveRange.end}`, expect: [/cotización|cotizacion/i, /total/i] },
+      { text: "okey quiero reservar", expect: [/\d{1,2}|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre/i, /cuántas personas|huéspedes/i], reject: [/fechas de ingreso y salida/i] },
+      { text: "ya te di las fechas ahora quiero hacer una reserva", expect: [/mantengo|conservo|\d{1,2}|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre/i, /cuántas personas|huéspedes/i], reject: [/fechas de ingreso y salida/i] },
+      { text: "2 personas", expect: [/disponible|ocupado|calendario|no pude confirmar/i] },
+      { text: "Sí, Pedro Vega", expect: [/pre-reserva|prereserva|código/i] },
     ],
   },
   {
@@ -195,7 +209,7 @@ const SCENARIOS = [
       { text: "Hola", expect: [/departamentos/i] },
       { text: "EC-LIN-606", expect: [/EC-LIN-606/i], reject: [/S\/\s?\d/] },
       { text: "¿Tiene piscina y cochera?", expect: [/Piscina|Cochera/i] },
-      { text: "¿Cuál es su ubicación?", expect: [/Lince/i], reject: [/https?:\/\//i] },
+      { text: "¿Cuál es su ubicación?", expect: [/Lince/i, /maps\.app\.goo\.gl|google\.com\/maps/i], reject: [/eurocasas\.net|drive\.google\.com/i] },
       { text: "¿Cuánto es la limpieza y estadía mínima?", expect: [/60/, /3\s*noche/i] },
     ],
   },

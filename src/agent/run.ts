@@ -48,7 +48,7 @@ export async function runAgent(input: AgentTurnInput): Promise<AgentTurnOutput> 
   };
 
   if (useLlm()) {
-    if (isCriticalAvailabilityTurn(context, input.text)) {
+    if (isCriticalAvailabilityTurn(context, input.text, input.turno)) {
       const guarded = await runDemo(toolContext, input.text);
       return { ...guarded, mode: "demo" };
     }
